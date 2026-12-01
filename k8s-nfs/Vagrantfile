@@ -1,0 +1,167 @@
+# -*- mode: ruby -*-
+# vi: set ft=ruby :
+
+# Kubernetes + NFS lab: three Oracle Linux 9 VMs form a kubeadm cluster (one
+# control plane, two workers) and a fourth VM exports one directory to those
+# three nodes and to nobody else. The cluster consumes the export through a
+# statically provisioned PersistentVolume, so the pods of a single Deployment
+# mount it ReadWriteMany over NFS.
+#
+# Prerequisites and usage are described in README.md.
+
+require "fileutils"
+
+LAB_DIR    = File.expand_path(__dir__)
+BOX        = ENV.fetch("K8S_LAB_BOX", "generic/oracle9")
+K8S_MINOR  = ENV.fetch("K8S_LAB_MINOR", "v1.37")
+CLUSTER    = ENV.fetch("K8S_LAB_CLUSTER", "k8s-nfs-lab")
+POD_CIDR   = ENV.fetch("K8S_LAB_POD_CIDR", "10.244.0.0/16")
+# Flannel is the smallest CNI that needs no BGP session and no operator.
+FLANNEL    = ENV.fetch("K8S_LAB_FLANNEL",
+                       "https://github.com/flannel-io/flannel/releases/latest/download/kube-flannel.yml")
+NFS_PATH   = "/srv/nfs/k8s-data"
+NFS_ZONE   = ENV.fetch("K8S_LAB_FIREWALL_ZONE", "public")
+NAMESPACE  = "nfs-demo"
+DEPLOYMENT = "web"
+
+CONTROL_MEMORY = Integer(ENV.fetch("K8S_LAB_CONTROL_MEMORY", "3072"))
+WORKER_MEMORY  = Integer(ENV.fetch("K8S_LAB_WORKER_MEMORY", "2048"))
+NFS_MEMORY     = Integer(ENV.fetch("K8S_LAB_NFS_MEMORY", "2048"))
+CPUS           = Integer(ENV.fetch("K8S_LAB_CPUS", "2"))
+
+# One isolated layer-2 segment for the cluster and the NFS server. Adapter 1
+# stays on the libvirt management network, which is what gives the VMs internet
+# access for the package repositories and the container images.
+NETWORK        = { name: "k8s-pub", host_ip: "10.70.1.1" }.freeze
+PUBLIC_NETWORK = "10.70.1.0"
+
+K8S_NODES = [
+  { name: "k8s1", ip: "10.70.1.11", mac: "525400C70111", role: "control-plane" },
+  { name: "k8s2", ip: "10.70.1.12", mac: "525400C70112", role: "worker" },
+  { name: "k8s3", ip: "10.70.1.13", mac: "525400C70113", role: "worker" },
+].freeze
+
+# The NFS server is deliberately not a cluster member: the point of the lab is
+# the storage being outside the cluster and reachable only by the three nodes.
+NFS_NODES = [
+  { name: "nfs1", ip: "10.70.1.21", mac: "525400C70121", role: "nfs" },
+].freeze
+
+CONTROL_PLANE = K8S_NODES.first
+
+STAGING      = "/home/vagrant/k8s-lab"
+LAB_ROOT_KEY = File.join(LAB_DIR, ".runtime", "lab_root_key")
+
+# Root SSH between the lab nodes: kubeadm joins the workers over SSH, so one
+# shared key pair keeps that bootstrap simple.
+unless File.exist?(LAB_ROOT_KEY)
+  FileUtils.mkdir_p(File.dirname(LAB_ROOT_KEY), mode: 0o700)
+  ok = system("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "k8s-lab-root",
+              "-f", LAB_ROOT_KEY)
+  raise "could not generate #{LAB_ROOT_KEY}" unless ok
+end
+
+def mac_with_colons(mac)
+  mac.scan(/../).join(":")
+end
+
+def lab_env(node)
+  {
+    "LAB_NODE"           => node[:name],
+    "LAB_ROLE"           => node[:role],
+    "LAB_IP"             => node[:ip],
+    "LAB_NIC_MAC"        => mac_with_colons(node[:mac]),
+    "LAB_CLUSTER_NAME"   => CLUSTER,
+    "LAB_PUBLIC_NETWORK" => PUBLIC_NETWORK,
+    "LAB_K8S_NODES"      => K8S_NODES.map { |n| "#{n[:name]}:#{n[:ip]}" }.join(","),
+    "LAB_NFS_NODES"      => NFS_NODES.map { |n| "#{n[:name]}:#{n[:ip]}" }.join(","),
+    "LAB_CONTROL_PLANE"  => CONTROL_PLANE[:name],
+    "LAB_CONTROL_PLANE_IP" => CONTROL_PLANE[:ip],
+    "LAB_NFS_SERVER"     => NFS_NODES.first[:name],
+    "LAB_NFS_IP"         => NFS_NODES.first[:ip],
+    "LAB_NFS_PATH"       => NFS_PATH,
+    "LAB_FIREWALL_ZONE"  => NFS_ZONE,
+    "LAB_NAMESPACE"      => NAMESPACE,
+    "LAB_DEPLOYMENT"     => DEPLOYMENT,
+    "LAB_POD_CIDR"       => POD_CIDR,
+    "LAB_K8S_MINOR"      => K8S_MINOR,
+    "LAB_FLANNEL_MANIFEST" => FLANNEL,
+    "LAB_STAGING"        => STAGING,
+  }
+end
+
+Vagrant.configure("2") do |config|
+  config.vm.box = BOX
+  config.vm.boot_timeout = 1200
+  # No 9p in the Oracle Linux kernel used by this box: everything is uploaded
+  # with file provisioners.
+  config.vm.synced_folder ".", "/vagrant", disabled: true
+
+  (K8S_NODES + NFS_NODES).each do |node|
+    config.vm.define node[:name] do |machine|
+      machine.vm.hostname = node[:name]
+
+      machine.vm.network "private_network",
+        ip: node[:ip], mac: node[:mac], auto_config: false,
+        libvirt__network_name: NETWORK[:name],
+        libvirt__host_ip: NETWORK[:host_ip],
+        libvirt__forward_mode: "none",
+        libvirt__dhcp_enabled: false,
+        bridge_stp: false
+
+      machine.vm.provider :libvirt do |lv|
+        lv.driver = "kvm"
+        case node[:role]
+        when "control-plane"
+          lv.memory = CONTROL_MEMORY
+          lv.cpus = CPUS
+        when "worker"
+          lv.memory = WORKER_MEMORY
+          lv.cpus = CPUS
+        else
+          lv.memory = NFS_MEMORY
+          lv.cpus = 1
+        end
+        lv.graphics_type = "none"
+        lv.video_type = "vga"
+        lv.disk_bus = "virtio"
+        lv.nic_model_type = "virtio"
+      end
+
+      machine.vm.provision "lab-scripts", type: "file",
+        source: "scripts", destination: "#{STAGING}/scripts"
+      machine.vm.provision "lab-manifests", type: "file",
+        source: "manifests", destination: "#{STAGING}/manifests"
+      machine.vm.provision "lab-key", type: "file",
+        source: LAB_ROOT_KEY, destination: "#{STAGING}/lab_root_key"
+
+      env = lab_env(node)
+
+      machine.vm.provision "base", type: "shell",
+        inline: "bash #{STAGING}/scripts/01-base.sh", env: env
+
+      if node[:role] != "nfs"
+        machine.vm.provision "k8s", type: "shell",
+          inline: "bash #{STAGING}/scripts/02-k8s-node.sh", env: env
+      end
+
+      # The cluster only makes sense once all three nodes are up, the export has
+      # to exist before a pod can mount it, and the objects need the cluster, so
+      # these steps are applied by ./lab in that order.
+      if node[:name] == CONTROL_PLANE[:name]
+        machine.vm.provision "cluster", type: "shell",
+          inline: "bash #{STAGING}/scripts/03-cluster.sh", env: env, run: "never"
+        machine.vm.provision "storage", type: "shell",
+          inline: "bash #{STAGING}/scripts/05-storage.sh", env: env, run: "never"
+      end
+
+      if node[:role] == "nfs"
+        machine.vm.provision "nfs", type: "shell",
+          inline: "bash #{STAGING}/scripts/04-nfs-server.sh", env: env, run: "never"
+      end
+
+      machine.vm.provision "status", type: "shell",
+        inline: "bash #{STAGING}/scripts/06-status.sh", env: env, run: "never"
+    end
+  end
+end

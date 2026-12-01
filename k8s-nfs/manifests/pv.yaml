@@ -1,0 +1,28 @@
+# The export that nfs1 publishes to the three cluster nodes (04-nfs-server.sh).
+# Capacity is a scheduling label only: NFS does not enforce it, so the volume and
+# the claim below must agree on the size for the binding to happen.
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: nfs-k8s-data
+  labels:
+    app.kubernetes.io/part-of: nfs-demo
+spec:
+  capacity:
+    storage: 5Gi
+  accessModes:
+    # ReadWriteMany is what an NFS export is good at: every pod, on any node,
+    # reads and writes the same directory at the same time.
+    - ReadWriteMany
+  persistentVolumeReclaimPolicy: Retain
+  # An empty class means "statically provisioned": no controller will ever try
+  # to satisfy this volume dynamically, and no default class can steal the claim.
+  storageClassName: ""
+  nfs:
+    server: 10.70.1.21
+    path: /srv/nfs/k8s-data
+  mountOptions:
+    - vers=4.1
+    - hard
+    - timeo=600
+    - retrans=2

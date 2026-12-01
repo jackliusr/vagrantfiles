@@ -1,0 +1,178 @@
+#!/usr/bin/env bash
+# Convenience wrapper around the vagrant/kubectl commands of the Kubernetes + NFS
+# lab.
+set -Eeuo pipefail
+
+cd "$(dirname "$(readlink -f "$0")")"
+
+SCRIPTS=/home/vagrant/k8s-lab/scripts
+SERVERS="k8s1 k8s2 k8s3"
+NFS_SERVER=nfs1
+NFS_IP=10.70.1.21
+NFS_PATH=/srv/nfs/k8s-data
+NS=${K8S_LAB_NAMESPACE:-nfs-demo}
+DEPLOYMENT=web
+
+usage() {
+  cat <<'EOF'
+Usage: ./lab <command> [args]
+
+  up                   create and provision the VMs (k8s1-3, nfs1)
+  cluster              kubeadm control plane, Flannel and the two workers
+  nfs                  export the directory and whitelist the cluster nodes
+  storage              create the namespace, PV, PVC and the Deployment
+  install              nfs + cluster + storage in one go
+  status               node, cluster, export and storage state
+  whitelist            show the export table and firewall rules, probe port 2049
+  demo                 prove one directory is shared by pods on three nodes
+  kubectl [args]       kubectl on k8s1 (default: get nodes -o wide)
+  ssh [node]           open a shell on a node (default k8s1)
+  provision NODE STEP  re-run one provisioning step (base, k8s, cluster, nfs, storage)
+  halt                 stop the VMs, keeping the cluster and the export
+  destroy              destroy the VMs (the cluster and its files go with them)
+  clean                destroy the VMs and remove .runtime/
+EOF
+}
+
+guest_sh()  { vagrant ssh "$1" -c "sudo bash $SCRIPTS/$2" 2> >(grep -v libvirt_ip_command >&2); }
+
+k() { vagrant ssh k8s1 -c "sudo kubectl $(printf '%q ' "$@")" 2> >(grep -v libvirt_ip_command >&2); }
+
+# port_probe HOST -> "open" or "blocked"
+port_probe() {
+  if timeout 5 bash -c "exec 3<>/dev/tcp/$1/2049" 2>/dev/null; then
+    echo open
+  else
+    echo blocked
+  fi
+}
+
+whitelist() {
+  echo "== export table on $NFS_SERVER (what the server is serving)"
+  vagrant ssh "$NFS_SERVER" -c "sudo exportfs -s" 2>/dev/null | tr -d '\r' | sed 's/^/    /'
+  echo
+  echo "== /etc/exports"
+  vagrant ssh "$NFS_SERVER" -c "sudo sed -n '/^# BEGIN k8s-lab/,/^# END k8s-lab/p' /etc/exports" \
+    2>/dev/null | tr -d '\r' | sed 's/^/    /'
+  echo
+  echo "== firewalld rich rules"
+  vagrant ssh "$NFS_SERVER" -c "sudo firewall-cmd --zone=public --list-rich-rules" \
+    2>/dev/null | tr -d '\r' | sed 's/^/    /'
+  echo
+  echo "== port 2049 from a cluster node (whitelisted, so it must answer)"
+  echo "    k8s1 -> $NFS_IP: $(vagrant ssh k8s1 -c "timeout 5 bash -c 'exec 3<>/dev/tcp/$NFS_IP/2049' >/dev/null 2>&1 && echo open || echo blocked" 2>/dev/null | tr -d '\r')"
+  echo
+  echo "== port 2049 from the host bridge address (same subnet, not whitelisted)"
+  echo "    10.70.1.1 -> $NFS_IP: $(port_probe "$NFS_IP")"
+  echo
+  echo "The host is on the lab bridge but is not in /etc/exports and has no"
+  echo "firewalld rule, so it can neither reach the port nor mount the export."
+}
+
+demo() {
+  local pods pod first last file
+  mapfile -t pods < <(k -n "$NS" get pods -l "app=$DEPLOYMENT" \
+    --no-headers -o custom-columns=NAME:.metadata.name 2>/dev/null | awk 'NF { print $1 }')
+  if [ "${#pods[@]}" -lt 3 ]; then
+    echo "ERROR: expected 3 running pods, found ${#pods[@]} - run ./lab storage first" >&2
+    exit 1
+  fi
+
+  echo "== one replica per node, one export"
+  k -n "$NS" get pods -l "app=$DEPLOYMENT" -o wide | sed 's/^/    /'
+
+  echo
+  echo "== the same directory as seen from every pod"
+  for pod in "${pods[@]}"; do
+    echo "    $pod:"
+    k -n "$NS" exec "$pod" -c nginx -- ls -1 /usr/share/nginx/html 2>/dev/null | sed 's/^/      /'
+  done
+
+  echo
+  echo "== write through one pod, read through another"
+  first=${pods[0]}
+  last=${pods[${#pods[@]}-1]}
+  file="shared-$(date +%s).txt"
+  k -n "$NS" exec "$first" -c nginx -- sh -c "date -u +%FT%TZ > /usr/share/nginx/html/$file"
+  echo "    $first wrote $file"
+  echo "    $last reads it: $(k -n "$NS" exec "$last" -c nginx -- cat "/usr/share/nginx/html/$file" 2>/dev/null | tr -d '\r')"
+  echo "    $NFS_SERVER holds it: $(vagrant ssh "$NFS_SERVER" -c "sudo ls -l $NFS_PATH/$file" 2>/dev/null | tr -d '\r')"
+
+  echo
+  echo "== the filesystem behind the pods"
+  k -n "$NS" exec "$first" -c nginx -- df -h /usr/share/nginx/html 2>/dev/null | sed 's/^/    /'
+
+  k -n "$NS" exec "$last" -c nginx -- rm -f "/usr/share/nginx/html/$file" >/dev/null 2>&1 || true
+  echo
+  echo "    ($file removed again)"
+}
+
+case "${1:-help}" in
+  up)
+    vagrant up --parallel
+    echo
+    if vagrant ssh k8s1 -c "sudo test -f /etc/kubernetes/admin.conf" >/dev/null 2>&1; then
+      echo "The VMs are up and the cluster exists. ./lab status shows where it stands;"
+      echo "./lab storage recreates the PV, the claim and the Deployment if needed."
+    else
+      echo "The four VMs are prepared. Next: ./lab nfs, then ./lab cluster, then ./lab storage"
+      echo "(or ./lab install for all three)."
+    fi
+    ;;
+  cluster)
+    guest_sh k8s1 03-cluster.sh
+    ;;
+  nfs)
+    guest_sh "$NFS_SERVER" 04-nfs-server.sh
+    ;;
+  storage)
+    guest_sh k8s1 05-storage.sh
+    ;;
+  install)
+    "${BASH_SOURCE[0]}" nfs
+    "${BASH_SOURCE[0]}" cluster
+    "${BASH_SOURCE[0]}" storage
+    ;;
+  status)
+    for node in $SERVERS $NFS_SERVER; do
+      guest_sh "$node" 06-status.sh
+      echo
+    done
+    ;;
+  whitelist)
+    whitelist
+    ;;
+  demo)
+    demo
+    ;;
+  kubectl)
+    shift
+    [ $# -gt 0 ] || set -- get nodes -o wide
+    k "$@"
+    ;;
+  ssh)
+    vagrant ssh "${2:-k8s1}"
+    ;;
+  provision)
+    [ $# -ge 3 ] || { usage; exit 2; }
+    vagrant provision "$2" --provision-with "$3"
+    ;;
+  halt)
+    vagrant halt
+    ;;
+  destroy)
+    vagrant destroy -f
+    ;;
+  clean)
+    vagrant destroy -f
+    rm -rf .runtime
+    echo "cluster and lab key removed"
+    ;;
+  help | -h | --help)
+    usage
+    ;;
+  *)
+    usage
+    exit 2
+    ;;
+esac

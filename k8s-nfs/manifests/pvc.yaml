@@ -1,0 +1,17 @@
+# The claim the Deployment uses. volumeName pins it to the PersistentVolume
+# above, so the binding is deterministic even if the cluster grows more volumes.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: nfs-k8s-data
+  namespace: nfs-demo
+  labels:
+    app.kubernetes.io/part-of: nfs-demo
+spec:
+  accessModes:
+    - ReadWriteMany
+  storageClassName: ""
+  volumeName: nfs-k8s-data
+  resources:
+    requests:
+      storage: 5Gi

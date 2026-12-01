@@ -1,0 +1,78 @@
+# Three replicas, one per node, all serving the same NFS directory. The
+# anti-affinity rule is required rather than preferred because the point of the
+# lab is to see the volume shared between nodes, not between pods on one node.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  namespace: nfs-demo
+  labels:
+    app: web
+    app.kubernetes.io/part-of: nfs-demo
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: web
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      # A replacement pod may only start once the old one is gone, so the
+      # anti-affinity rule is never asked to fit four replicas on three nodes.
+      maxSurge: 0
+      maxUnavailable: 1
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app: web
+              topologyKey: kubernetes.io/hostname
+      initContainers:
+        # Writes through the claim before nginx starts: this is what proves the
+        # volume is mounted read-write, and the per-pod file name is what the
+        # other replicas look for in ./lab demo.
+        - name: seed
+          image: nginx:alpine
+          command:
+            - /bin/sh
+            - -c
+            - |
+              set -eu
+              dir=/usr/share/nginx/html
+              printf 'served by %s on %s at %s\n' \
+                "$(hostname)" "$NODE_NAME" "$(date -u +%FT%TZ)" > "$dir/index.html"
+              printf '%s\n' "$(date -u +%FT%TZ)" > "$dir/hello-$(hostname).txt"
+              ls -l "$dir"
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+          volumeMounts:
+            - name: data
+              mountPath: /usr/share/nginx/html
+      containers:
+        - name: nginx
+          image: nginx:alpine
+          ports:
+            - name: http
+              containerPort: 80
+          readinessProbe:
+            httpGet:
+              path: /
+              port: http
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          volumeMounts:
+            - name: data
+              mountPath: /usr/share/nginx/html
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: nfs-k8s-data

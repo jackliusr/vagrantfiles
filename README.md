@@ -14,6 +14,7 @@ the larger labs wrap the common commands in a `./lab` helper.
 | [rhel-ha-oracle](rhel-ha-oracle/) | Two-node Red Hat HA cluster (Pacemaker + Corosync + `pcs`) with SBD fencing and an Oracle 19c single instance on shared iSCSI storage | libvirt/QEMU, `generic/oracle8` | Bundled shell steps `01`–`07` via `./lab` |
 | [vcs-oracle](vcs-oracle/) | Two-node Veritas InfoScale (VCS) cluster with VXFEN I/O fencing and an Oracle 19c single instance on PR-capable iSCSI LUNs | libvirt/QEMU, `generic/oracle8` | Bundled shell steps `01`–`08` via `./lab` |
 | [cephfs](cephfs/) | Ceph File System cluster lab: three nodes with three monitors, two managers, six OSDs and an active/standby MDS pair serving one CephFS volume to two client VMs | libvirt/QEMU, `generic/oracle9` | Bundled shell steps `01`–`04` via `./lab` |
+| [k8s-nfs](k8s-nfs/) | Three-node `kubeadm` cluster (one control plane, two workers, Flannel) plus an NFS server that exports one directory to those nodes only, consumed through a static PV/PVC by a three-replica Deployment | libvirt/QEMU, `generic/oracle9` | Bundled shell steps via `./lab` |
 | [oracle-11g](oracle-11g/) | Single-node Oracle Database 11g R2 installation | VirtualBox, `boxcutter/oel66` | Puppet (`manifests/base.pp`, `oracle` module) |
 | [chef-workstation](chef-workstation/) | ChefDK workstation with `vim` | VirtualBox, `hashicorp/precise64` | `setupChefDk.sh` |
 | [puppet-template](puppet-template/) | Puppet walkthrough that pulls a module from Puppet Forge and installs Elasticsearch | VirtualBox, `ubuntu/trusty64` | `apt-update.sh`, `install-puppet-modules.sh`, Puppet |
@@ -44,10 +45,13 @@ separate step.
   so they are **not** in this repository. Missing media only skips the matching
   provisioning step, so `vagrant up` still produces working nodes.
 
-`cephfs` has no host-side storage to set up and needs no sudo on the host, but
-its guests do need internet access: the Ceph RPMs come from `download.ceph.com`
-and cephadm pulls the Ceph container image from `quay.io`. See
-[cephfs/README.md](cephfs/README.md) for the 16 GB / 40 GB sizing.
+`cephfs` and `k8s-nfs` have no host-side storage to set up and need no sudo on
+the host, but their guests do need internet access: the Ceph RPMs come from
+`download.ceph.com` and cephadm pulls the Ceph container image from `quay.io`,
+while the Kubernetes lab installs `containerd.io` and kubeadm from
+`download.docker.com` and `pkgs.k8s.io` and pulls images from `registry.k8s.io`.
+See [cephfs/README.md](cephfs/README.md) for the 16 GB / 40 GB sizing and
+[k8s-nfs/README.md](k8s-nfs/README.md) for the 9 GB / 40 GB one.
 
 ### rhel-ha-oracle
 
@@ -116,6 +120,32 @@ cd cephfs
 Capacity is 6 x 8 GB raw, 16 GB usable at size 3 — small on purpose, so
 rebalancing and recovery finish while you watch. `./lab bench` measures RADOS
 and CephFS throughput, and the dashboard is on `https://10.60.1.11:8443`.
+
+### k8s-nfs
+
+A Kubernetes cluster with storage that lives outside it: three Oracle Linux 9
+nodes run a `kubeadm` control plane and two workers on Flannel, and a fourth VM
+is a plain NFS server. The export names the three node addresses in
+`/etc/exports` and firewalld opens `nfs`, `mountd` and `rpc-bind` to those same
+addresses, so the host bridge (`10.70.1.1`), a client added later or any other
+VM in the lab cannot mount it. On the cluster the export becomes a static
+`ReadWriteMany` PersistentVolume and a claim, and a three-replica `nginx`
+Deployment with required anti-affinity puts one pod on each node — every pod
+writes the same directory, which is the difference between `ReadWriteMany` and
+`ReadWriteOnce` made visible.
+
+```bash
+cd k8s-nfs
+./lab up        # four provisioned VMs (k8s1-3, nfs1)
+./lab nfs       # export /srv/nfs/k8s-data, whitelist the three nodes
+./lab cluster   # kubeadm init, Flannel, join k8s2 and k8s3
+./lab storage   # namespace, PV, PVC, Deployment
+./lab status    # nodes, pods, volume, claim, export table
+./lab demo      # write through one pod, read through another
+./lab whitelist # export table, firewall rules, port 2049 probe
+```
+
+`./lab install` runs `nfs`, `cluster` and `storage` in order.
 
 ## Disaster recovery lab (libvirt)
 
@@ -216,5 +246,6 @@ Additions are updated only when the host is Windows.
 * The Oracle cluster labs use `generic/oracle8` (Oracle Linux 8.9) by default;
   the Oracle 19c base release cannot be built on Oracle Linux 9 (glibc 2.34).
   The `cephfs` lab uses `generic/oracle9` because the current Ceph packages
-  (`cephadm`, `ceph-common`) are only built for EL9.
+  (`cephadm`, `ceph-common`) are only built for EL9, and `k8s-nfs` uses the same
+  box so the two EL9 labs share one image.
 * Licensed under the [MIT License](LICENSE.md).
