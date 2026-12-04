@@ -1,0 +1,139 @@
+# -*- mode: ruby -*-
+# vi: set ft=ruby :
+
+# Multikernel lab: one Ubuntu 24.04 VM that reboots into the multikernel
+# kernel and then runs several independent Linux kernels side by side. Each
+# spawned kernel owns its CPUs, its memory and a container image as its root
+# filesystem, and runs directly on the hardware without a hypervisor.
+#
+# The lab follows https://multikernel.io/getting-started.html; README.md
+# describes the steps, the sizing rules and the troubleshooting.
+
+BOX       = ENV.fetch("MK_LAB_BOX", "cloud-image/ubuntu-24.04")
+HOST      = ENV.fetch("MK_LAB_HOST", "mk1")
+CPUS      = Integer(ENV.fetch("MK_LAB_CPUS", "8"))
+MEMORY    = Integer(ENV.fetch("MK_LAB_MEMORY", "12288"))
+DISK_GB   = Integer(ENV.fetch("MK_LAB_DISK_GB", "40"))
+
+# The pool is one contiguous run of physical memory, so it is sized once, on a
+# freshly booted host, and the boot parameters in 02-kernel.sh are what make a
+# large enough range available. The fallback keeps the lab usable (with one
+# kernel fewer) on a busier machine.
+POOL_CPUS     = ENV.fetch("MK_LAB_POOL_CPUS", "4-7")
+POOL_MEMORY   = ENV.fetch("MK_LAB_POOL_MEMORY", "4GB")
+POOL_FALLBACK = ENV.fetch("MK_LAB_POOL_FALLBACK", "3GB")
+
+# Released packages this lab installs. Both projects tag every release.
+KERNEL_TAG  = ENV.fetch("MK_LAB_KERNEL_TAG", "v7.0.14-mk6")
+KERNEL_REL  = ENV.fetch("MK_LAB_KERNEL_RELEASE", KERNEL_TAG.sub(/\Av/, ""))
+KERNEL_DEBV = ENV.fetch("MK_LAB_KERNEL_DEB_VERSION", "7.0.14-1")
+KERF_TAG    = ENV.fetch("MK_LAB_KERF_TAG", "v0.6.0")
+KERF_VER    = ENV.fetch("MK_LAB_KERF_VERSION", "0.6.0")
+
+STAGING = "/home/vagrant/mk-lab"
+
+# One kernel per entry. The instance memory has to be a whole number of pool
+# regions (1 GB here), and everything a kernel needs besides its RAM - the
+# DAXFS image, the loaded kernel image and the pool's own device tree - comes
+# out of the same pool, so the sizes have to leave room for them.
+INSTANCES = [
+  {
+    name:       "web",
+    cpus:       "4-5",
+    memory:     "1GB",
+    image:      "httpd:latest",
+    entrypoint: "/usr/local/apache2/bin/httpd -DFOREGROUND",
+  },
+  {
+    name:       "api",
+    cpus:       "6",
+    memory:     "1GB",
+    image:      "redis:7-alpine",
+    entrypoint: "/usr/local/bin/redis-server",
+  },
+  {
+    name:       "shell",
+    cpus:       "7",
+    memory:     "1GB",
+    image:      "alpine:3.21",
+    entrypoint: "/bin/sleep 86400",
+  },
+].freeze
+
+def lab_env
+  env = {
+    "LAB_NODE"               => HOST,
+    "LAB_STAGING"            => STAGING,
+    "LAB_CPUS"               => CPUS.to_s,
+    "LAB_MEMORY_MB"          => MEMORY.to_s,
+    "LAB_POOL_CPUS"          => POOL_CPUS,
+    "LAB_POOL_MEMORY"        => POOL_MEMORY,
+    "LAB_POOL_FALLBACK"      => POOL_FALLBACK,
+    "LAB_KERNEL_TAG"         => KERNEL_TAG,
+    "LAB_KERNEL_RELEASE"     => KERNEL_REL,
+    "LAB_KERNEL_DEB_VERSION" => KERNEL_DEBV,
+    "LAB_KERF_TAG"           => KERF_TAG,
+    "LAB_KERF_VERSION"       => KERF_VER,
+    "LAB_INSTANCE_NAMES"     => INSTANCES.map { |i| i[:name] }.join(" "),
+  }
+  INSTANCES.each do |i|
+    key = i[:name].upcase
+    env["LAB_#{key}_CPUS"]       = i[:cpus]
+    env["LAB_#{key}_MEMORY"]     = i[:memory]
+    env["LAB_#{key}_IMAGE"]      = i[:image]
+    env["LAB_#{key}_ENTRYPOINT"] = i[:entrypoint]
+  end
+  env
+end
+
+Vagrant.configure("2") do |config|
+  config.vm.box = BOX
+  config.vm.boot_timeout = 1200
+  # The lab needs no shared folder: every file is uploaded with a provisioner.
+  config.vm.synced_folder ".", "/vagrant", disabled: true
+
+  config.vm.define HOST do |machine|
+    machine.vm.hostname = HOST
+
+    machine.vm.provider :libvirt do |lv|
+      lv.driver = "kvm"
+      lv.memory = MEMORY
+      lv.cpus = CPUS
+      # A single NUMA node gives the guest an SRAT, which is what makes its
+      # memory blocks offlineable: the host kernel carves the pool out of them.
+      lv.numa_nodes = [{ cpus: "0-#{CPUS - 1}", memory: MEMORY.to_s }]
+      lv.machine_virtual_size = DISK_GB
+      lv.graphics_type = "none"
+      lv.video_type = "vga"
+      lv.disk_bus = "virtio"
+      lv.nic_model_type = "virtio"
+    end
+
+    env = lab_env
+
+    machine.vm.provision "lab-scripts", type: "file",
+      source: "scripts", destination: "#{STAGING}/scripts"
+    machine.vm.provision "lab-initrd-init", type: "file",
+      source: "files/initrd-init", destination: "#{STAGING}/initrd-init"
+
+    # Records the settings above in /etc/mk-lab/lab.env for the steps that are
+    # run over SSH instead of through a provisioner.
+    machine.vm.provision "env", type: "shell",
+      inline: "bash #{STAGING}/scripts/00-env.sh", env: env, run: "never"
+
+    machine.vm.provision "base", type: "shell",
+      inline: "bash #{STAGING}/scripts/01-base.sh", env: env
+
+    # The kernel package only takes effect after a reboot, and the pool, the
+    # instances and the status need the multikernel kernel running, so those
+    # steps are applied by ./lab in that order.
+    machine.vm.provision "kernel", type: "shell",
+      inline: "bash #{STAGING}/scripts/02-kernel.sh", env: env, run: "never"
+    machine.vm.provision "kerf", type: "shell",
+      inline: "bash #{STAGING}/scripts/03-kerf.sh", env: env, run: "never"
+    machine.vm.provision "pool", type: "shell",
+      inline: "bash #{STAGING}/scripts/04-pool.sh", env: env, run: "never"
+    machine.vm.provision "status", type: "shell",
+      inline: "bash #{STAGING}/scripts/06-status.sh", env: env, run: "never"
+  end
+end

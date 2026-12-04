@@ -1,9 +1,10 @@
 # vagrantfiles
 
 Vagrant environments I use in different projects or while learning different
-software products: Oracle databases and clustering, configuration management,
-and Windows. Everything is driven by a `Vagrantfile` in its own directory, and
-the larger labs wrap the common commands in a `./lab` helper.
+software products: Oracle databases and clustering, Linux kernels, distributed
+storage, Kubernetes, configuration management, and Windows. Everything is
+driven by a `Vagrantfile` in its own directory, and the larger labs wrap the
+common commands in a `./lab` helper.
 
 ## Contents
 
@@ -15,6 +16,7 @@ the larger labs wrap the common commands in a `./lab` helper.
 | [vcs-oracle](vcs-oracle/) | Two-node Veritas InfoScale (VCS) cluster with VXFEN I/O fencing and an Oracle 19c single instance on PR-capable iSCSI LUNs | libvirt/QEMU, `generic/oracle8` | Bundled shell steps `01`–`08` via `./lab` |
 | [cephfs](cephfs/) | Ceph File System cluster lab: three nodes with three monitors, two managers, six OSDs and an active/standby MDS pair serving one CephFS volume to two client VMs | libvirt/QEMU, `generic/oracle9` | Bundled shell steps `01`–`04` via `./lab` |
 | [k8s-nfs](k8s-nfs/) | Three-node `kubeadm` cluster (one control plane, two workers, Flannel) plus an NFS server that exports one directory to those nodes only, consumed through a static PV/PVC by a three-replica Deployment | libvirt/QEMU, `generic/oracle9` | Bundled shell steps via `./lab` |
+| [multikernel](multikernel/) | Multikernel lab: one VM boots a multikernel host, sets aside a pool of CPUs and memory, and runs three more Linux kernels side by side, each with a container image as its root filesystem | libvirt/QEMU, `cloud-image/ubuntu-24.04` | Bundled shell steps via `./lab` |
 | [oracle-11g](oracle-11g/) | Single-node Oracle Database 11g R2 installation | VirtualBox, `boxcutter/oel66` | Puppet (`manifests/base.pp`, `oracle` module) |
 | [chef-workstation](chef-workstation/) | ChefDK workstation with `vim` | VirtualBox, `hashicorp/precise64` | `setupChefDk.sh` |
 | [puppet-template](puppet-template/) | Puppet walkthrough that pulls a module from Puppet Forge and installs Elasticsearch | VirtualBox, `ubuntu/trusty64` | `apt-update.sh`, `install-puppet-modules.sh`, Puppet |
@@ -147,6 +149,35 @@ cd k8s-nfs
 
 `./lab install` runs `nfs`, `cluster` and `storage` in order.
 
+## Kernel lab (libvirt)
+
+### multikernel
+
+Several independent Linux kernels on one machine, without a hypervisor. A
+single Ubuntu 24.04 VM reboots into the multikernel kernel
+(`CONFIG_MULTIKERNEL`), sets aside CPUs 4-7 and 4 GB of memory as a resource
+pool, and boots three more kernels out of that pool. Each one gets its own
+CPUs, its own memory and a container image as its root filesystem, and `kerf`
+reaches it over vsock the way `docker exec` reaches a container.
+
+```bash
+cd multikernel
+./lab up        # VM, toolchain, Docker, busybox
+./lab install   # kernel + reboot + kerf + DAXFS + pool + three kernels
+./lab status    # host pool, plus each kernel's CPUs, memory and uptime
+./lab exec web /usr/local/apache2/bin/httpd -v
+./lab console api
+./lab cleanup   # kernels gone, pool back to the host
+```
+
+The lab is built from [multikernel.io/getting-started](https://multikernel.io/getting-started.html).
+Three details make it work inside a VM: the private `initramfs-mk-lab.img`
+carries `daxfs.ko` and the multikernel vsock transport (the released kernel
+builds both as modules), the VM boots with `movablecore=9G` so the pool has a
+contiguous range to take, and every kernel is 1 GB because the pool is handed
+out in whole 1 GB regions. See [multikernel/README.md](multikernel/README.md)
+for the step-by-step labs, the sizing rules and the troubleshooting.
+
 ## Disaster recovery lab (libvirt)
 
 ### dr-oracle
@@ -248,4 +279,8 @@ Additions are updated only when the host is Windows.
   The `cephfs` lab uses `generic/oracle9` because the current Ceph packages
   (`cephadm`, `ceph-common`) are only built for EL9, and `k8s-nfs` uses the same
   box so the two EL9 labs share one image.
+* `multikernel` is the only lab that runs on Ubuntu: the multikernel packages
+  are built against glibc 2.38, which the Oracle Linux 8/9 boxes do not have.
+  It asks libvirt for a 12 GB VM with a 40 GB disk, and its pool and kernels
+  only exist until the VM reboots.
 * Licensed under the [MIT License](LICENSE.md).

@@ -1,0 +1,202 @@
+#!/usr/bin/env bash
+# Convenience wrapper around the vagrant/kerf commands of the multikernel lab.
+set -Eeuo pipefail
+
+cd "$(dirname "$(readlink -f "$0")")"
+
+HOST=${MK_LAB_HOST:-mk1}
+SCRIPTS=/home/vagrant/mk-lab/scripts
+INSTANCE_NAMES=${MK_LAB_INSTANCE_NAMES:-"web api shell"}
+
+usage() {
+  cat <<'EOF'
+Usage: ./lab <command> [args]
+
+  up                   create and provision the VM (mk1)
+  kernel               install the multikernel kernel packages
+  boot                 reboot into that kernel, then install kerf and DAXFS
+  kerf                 (re)install kerf, DAXFS and the lab initramfs
+  pool                 set aside the CPUs and memory of the resource pool
+  instances [NAME...]  create, load and boot the kernels (default: web api shell)
+  install              kernel + boot + pool + instances in one go
+  status               host kernel, resource pool and per-kernel state
+  exec [NAME] [CMD...] run a command inside a kernel (default: web ls /)
+  net [NAME]           bring loopback up in a kernel (default: api)
+  console [NAME]       attach to a kernel's console (default: web)
+  logs [NAME]          the console log of a kernel's last boot
+  update NAME [OPTS]   resize a running kernel (kerf update passthrough)
+  dump [NAME]          device tree of the pool, or of an instance, as DTS
+  cpus                 the physical CPU IDs the pool allocates by
+  initrd [NAME]        boot a kernel from the initramfs alone (no container)
+  stop NAME...         shut down, unload and delete one or more kernels
+  cleanup              delete every kernel and return the pool to the host
+  ssh [node]           open a shell in the VM
+  provision NODE STEP  re-run one provisioning step (base, kernel, kerf, pool, status)
+  halt                 stop the VM; the pool and its kernels do not survive
+  destroy, clean       destroy the VM
+EOF
+}
+
+# Re-upload the working tree, then run a provisioning step as root. The
+# provisioner run also hands the step the values of the Vagrantfile.
+upload() {
+  vagrant provision "$HOST" --provision-with lab-scripts,lab-initrd-init,env >/dev/null
+}
+
+step() {
+  vagrant provision "$HOST" --provision-with "lab-scripts,lab-initrd-init,env,$1"
+}
+
+guest_sh() {
+  local script=$1
+  shift
+  local cmd
+  cmd=$(printf '%q ' sudo bash "$SCRIPTS/$script" "$@")
+  vagrant ssh "$HOST" -c "$cmd" 2> >(grep -v libvirt_ip_command >&2)
+}
+
+krun() {
+  local cmd
+  cmd=$(printf '%q ' sudo kerf "$@")
+  vagrant ssh "$HOST" -c "$cmd" 2> >(grep -v libvirt_ip_command >&2)
+}
+
+wait_ssh() {
+  local deadline=$((SECONDS + 240))
+  while ! vagrant ssh "$HOST" -c true >/dev/null 2>&1; do
+    [ "$SECONDS" -lt "$deadline" ] || { echo "the VM does not answer SSH" >&2; exit 1; }
+    sleep 3
+  done
+}
+
+boot() {
+  vagrant reload
+  wait_ssh
+  local running
+  running=$(vagrant ssh "$HOST" -c 'uname -r' 2>/dev/null | tr -d '\r')
+  case "$running" in
+    *-mk*) echo "running $running" ;;
+    *)
+      echo "ERROR: the VM booted $running, not the multikernel kernel." >&2
+      echo "Check that /etc/default/grub.d/99-multikernel-lab.cfg is present and" >&2
+      echo "rerun ./lab kernel, then ./lab boot." >&2
+      exit 1
+      ;;
+  esac
+  step kerf
+}
+
+case "${1:-help}" in
+  up)
+    vagrant up
+    echo
+    echo "The VM is prepared. Next: ./lab install (or the individual steps:"
+    echo "./lab kernel, ./lab boot, ./lab pool, ./lab instances)."
+    ;;
+  kernel)
+    step kernel
+    ;;
+  boot)
+    boot
+    ;;
+  kerf)
+    step kerf
+    ;;
+  pool)
+    step pool
+    ;;
+  instances)
+    shift
+    if [ $# -eq 0 ]; then
+      # shellcheck disable=SC2086
+      set -- $INSTANCE_NAMES
+    fi
+    upload
+    for name in "$@"; do
+      guest_sh 05-instance.sh "$name"
+      echo
+    done
+    step status
+    ;;
+  install)
+    step kernel
+    boot
+    step pool
+    # shellcheck disable=SC2086
+    for name in $INSTANCE_NAMES; do
+      guest_sh 05-instance.sh "$name"
+      echo
+    done
+    step status
+    ;;
+  status)
+    step status
+    ;;
+  exec)
+    shift
+    name=${1:-web}
+    [ $# -gt 0 ] && shift
+    [ $# -gt 0 ] || set -- /bin/ls /
+    krun exec "$name" "$@"
+    ;;
+  net)
+    # A spawned kernel starts with its own, empty network stack: loopback is
+    # down until something brings it up.
+    krun exec "${2:-api}" /bin/sh -c \
+      'ifconfig lo up 2>/dev/null || /bin/busybox ifconfig lo up; ifconfig lo 2>/dev/null || /bin/busybox ifconfig lo'
+    ;;
+  console)
+    krun console "${2:-web}"
+    ;;
+  logs)
+    name=${2:-web}
+    vagrant ssh "$HOST" -c "sudo cat /var/log/mk-lab/$name-console.log" 2>/dev/null \
+      | tr -d '\r'
+    ;;
+  update)
+    shift
+    [ $# -ge 2 ] || { usage; exit 2; }
+    krun update "$@"
+    ;;
+  dump)
+    shift
+    krun dump --dts "$@"
+    ;;
+  cpus)
+    krun cpus
+    ;;
+  initrd)
+    upload
+    guest_sh 08-initrd.sh "${2:-initrd}"
+    ;;
+  stop)
+    shift
+    [ $# -gt 0 ] || { usage; exit 2; }
+    upload
+    guest_sh 07-cleanup.sh "$@"
+    ;;
+  cleanup)
+    upload
+    guest_sh 07-cleanup.sh
+    ;;
+  ssh)
+    vagrant ssh "${2:-$HOST}"
+    ;;
+  provision)
+    [ $# -ge 3 ] || { usage; exit 2; }
+    vagrant provision "$2" --provision-with "$3"
+    ;;
+  halt)
+    vagrant halt
+    ;;
+  destroy|clean)
+    vagrant destroy -f
+    ;;
+  help|-h|--help)
+    usage
+    ;;
+  *)
+    usage
+    exit 2
+    ;;
+esac

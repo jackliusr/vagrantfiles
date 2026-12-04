@@ -1,0 +1,40 @@
+#!/bin/sh
+# /init of the lab initramfs. `kerf load --initrd` hands it to a spawned kernel
+# so that the kernel can find the modules it builds out of tree:
+#
+#   - daxfs.ko  the filesystem that carries the container image as the root
+#   - vsock.ko, mk_transport.ko  the transport kerf-init listens on, which is
+#     what `kerf exec` connects to
+#
+# With a daxfs root on the command line the boot is handed to /.kerf-init, the
+# PID 1 kerf puts inside the image; without one the initramfs is the whole
+# system and the kernel drops to a shell (the conventional boot of the guide).
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+
+insmod /daxfs.ko 2>/dev/null || echo "initramfs: daxfs.ko did not load"
+insmod /vsock/vsock.ko 2>/dev/null || true
+insmod /vsock/mk_transport.ko 2>/dev/null || true
+
+rootflags=
+for arg in $(cat /proc/cmdline); do
+  case $arg in
+    rootflags=*) rootflags=${arg#rootflags=} ;;
+  esac
+done
+
+if [ -z "$rootflags" ]; then
+  echo "initramfs: no daxfs root on the command line, starting a shell"
+  exec /bin/sh -i
+fi
+
+mkdir -p /newroot
+if ! mount -t daxfs -o "$rootflags" daxfs /newroot; then
+  echo "initramfs: mounting daxfs ($rootflags) failed, starting a shell"
+  exec /bin/sh -i
+fi
+
+echo "initramfs: daxfs mounted, handing over to /.kerf-init"
+exec switch_root /newroot /.kerf-init
