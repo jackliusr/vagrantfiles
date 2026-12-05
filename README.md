@@ -16,6 +16,7 @@ common commands in a `./lab` helper.
 | [vcs-oracle](vcs-oracle/) | Two-node Veritas InfoScale (VCS) cluster with VXFEN I/O fencing and an Oracle 19c single instance on PR-capable iSCSI LUNs | libvirt/QEMU, `generic/oracle8` | Bundled shell steps `01`–`08` via `./lab` |
 | [cephfs](cephfs/) | Ceph File System cluster lab: three nodes with three monitors, two managers, six OSDs and an active/standby MDS pair serving one CephFS volume to two client VMs | libvirt/QEMU, `generic/oracle9` | Bundled shell steps `01`–`04` via `./lab` |
 | [k8s-nfs](k8s-nfs/) | Three-node `kubeadm` cluster (one control plane, two workers, Flannel) plus an NFS server that exports one directory to those nodes only, consumed through a static PV/PVC by a three-replica Deployment | libvirt/QEMU, `generic/oracle9` | Bundled shell steps via `./lab` |
+| [kubevirt-bmc](kubevirt-bmc/) | KubeVirt lab: a `kubeadm` cluster with KubeVirt, CDI and two virtual machines that each have their own KubeVirtBMC, driven over IPMI and Redfish from outside the cluster | libvirt/QEMU, `generic/oracle9` | Bundled shell steps via `./lab` |
 | [multikernel](multikernel/) | Multikernel lab: one VM boots a multikernel host, sets aside a pool of CPUs and memory, and runs three more Linux kernels side by side, each with a container image as its root filesystem | libvirt/QEMU, `cloud-image/ubuntu-24.04` | Bundled shell steps via `./lab` |
 | [oracle-11g](oracle-11g/) | Single-node Oracle Database 11g R2 installation | VirtualBox, `boxcutter/oel66` | Puppet (`manifests/base.pp`, `oracle` module) |
 | [chef-workstation](chef-workstation/) | ChefDK workstation with `vim` | VirtualBox, `hashicorp/precise64` | `setupChefDk.sh` |
@@ -47,13 +48,16 @@ separate step.
   so they are **not** in this repository. Missing media only skips the matching
   provisioning step, so `vagrant up` still produces working nodes.
 
-`cephfs` and `k8s-nfs` have no host-side storage to set up and need no sudo on
-the host, but their guests do need internet access: the Ceph RPMs come from
-`download.ceph.com` and cephadm pulls the Ceph container image from `quay.io`,
-while the Kubernetes lab installs `containerd.io` and kubeadm from
-`download.docker.com` and `pkgs.k8s.io` and pulls images from `registry.k8s.io`.
-See [cephfs/README.md](cephfs/README.md) for the 16 GB / 40 GB sizing and
-[k8s-nfs/README.md](k8s-nfs/README.md) for the 9 GB / 40 GB one.
+`cephfs`, `k8s-nfs` and `kubevirt-bmc` have no host-side storage to set up and
+need no sudo on the host, but their guests do need internet access: the Ceph
+RPMs come from `download.ceph.com` and cephadm pulls the Ceph container image
+from `quay.io`, while the Kubernetes labs install `containerd.io` and kubeadm
+from `download.docker.com` and `pkgs.k8s.io` and pull images from
+`registry.k8s.io`, `quay.io`, `gcr.io` and Docker Hub.
+See [cephfs/README.md](cephfs/README.md) for the 16 GB / 40 GB sizing,
+[k8s-nfs/README.md](k8s-nfs/README.md) for the 9 GB / 40 GB one and
+[kubevirt-bmc/README.md](kubevirt-bmc/README.md) for the 11 GB one and its
+nested-virtualisation requirement.
 
 ### rhel-ha-oracle
 
@@ -148,6 +152,36 @@ cd k8s-nfs
 ```
 
 `./lab install` runs `nfs`, `cluster` and `storage` in order.
+
+## Virtualisation lab (libvirt)
+
+### kubevirt-bmc
+
+KubeVirt on a three-node `kubeadm` cluster, with out-of-band management added
+back. Two virtual machines (`edge1`, `edge2`) run as KubeVirt VMIs, and each one
+has its own `VirtualMachineBMC`: a small pod that answers IPMI on UDP 623 and
+Redfish over HTTP for that machine alone, exposed on the lab network with a
+NodePort. Powering a server on, resetting it, changing its boot device and
+inserting an ISO are all done over those two protocols; `kubectl` is only used
+to watch the result.
+
+```bash
+cd kubevirt-bmc
+./lab up        # three provisioned VMs (k8s1-3)
+./lab cluster   # kubeadm init, Flannel, join k8s2 and k8s3
+./lab install   # KubeVirt + CDI + storage, cert-manager + KubeVirtBMC, the two VMs
+./lab status    # nodes, KubeVirt, VMs, BMCs and their NodePorts
+./lab demo      # power edge1 on over IPMI, check it over Redfish, force it off
+./lab media edge1   # insert a Tiny Core ISO over Redfish and boot from it
+```
+
+The guests need `/dev/kvm`, so the host must allow nested virtualisation; the
+`Vagrantfile` already passes `host-passthrough` through to them. Without it
+KubeVirt falls back to emulation, which the lab reports but is far too slow to
+be useful. CDI and the local-path provisioner are only there because
+KubeVirtBMC's virtual media imports an ISO into a `DataVolume`; see
+[kubevirt-bmc/README.md](kubevirt-bmc/README.md) for the two-protocol walkthrough
+and the troubleshooting.
 
 ## Kernel lab (libvirt)
 
@@ -277,8 +311,8 @@ Additions are updated only when the host is Windows.
 * The Oracle cluster labs use `generic/oracle8` (Oracle Linux 8.9) by default;
   the Oracle 19c base release cannot be built on Oracle Linux 9 (glibc 2.34).
   The `cephfs` lab uses `generic/oracle9` because the current Ceph packages
-  (`cephadm`, `ceph-common`) are only built for EL9, and `k8s-nfs` uses the same
-  box so the two EL9 labs share one image.
+  (`cephadm`, `ceph-common`) are only built for EL9, and `k8s-nfs` and
+  `kubevirt-bmc` use the same box so the three EL9 labs share one image.
 * `multikernel` is the only lab that runs on Ubuntu: the multikernel packages
   are built against glibc 2.38, which the Oracle Linux 8/9 boxes do not have.
   It asks libvirt for a 12 GB VM with a 40 GB disk, and its pool and kernels

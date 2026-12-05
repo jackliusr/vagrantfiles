@@ -1,0 +1,67 @@
+# edge2: the second managed server. It exists to show that a BMC speaks for one
+# machine only - powering edge1 on or off never touches edge2 - and to give the
+# lab two independent power states to compare.
+---
+apiVersion: kubevirt.io/v1
+kind: VirtualMachine
+metadata:
+  name: edge2
+  namespace: bmc-lab
+  labels:
+    app.kubernetes.io/part-of: kubevirt-bmc-lab
+    lab.kubevirt.io/server: edge2
+spec:
+  runStrategy: Halted
+  template:
+    metadata:
+      labels:
+        kubevirt.io/domain: edge2
+        lab.kubevirt.io/server: edge2
+    spec:
+      domain:
+        cpu:
+          cores: 1
+        resources:
+          requests:
+            memory: 256Mi
+        devices:
+          disks:
+            - name: root
+              disk:
+                bus: virtio
+            - name: cdrom
+              cdrom:
+                bus: sata
+          interfaces:
+            - name: default
+              masquerade: {}
+      networks:
+        - name: default
+          pod: {}
+      volumes:
+        - name: root
+          containerDisk:
+            image: quay.io/kubevirt/cirros-container-disk-demo:latest
+---
+apiVersion: bmc.kubevirt.io/v1beta1
+kind: VirtualMachineBMC
+metadata:
+  name: edge2
+  namespace: bmc-lab
+  labels:
+    app.kubernetes.io/part-of: kubevirt-bmc-lab
+    lab.kubevirt.io/server: edge2
+spec:
+  virtualMachineRef:
+    name: edge2
+  authSecretRef:
+    name: bmc-credentials
+  ipmi:
+    enabled: true
+  service:
+    type: NodePort
+  redfish:
+    virtualMedia:
+      storage:
+        storageClassName: local-path
+        volumeMode: Filesystem

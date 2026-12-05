@@ -1,0 +1,171 @@
+# -*- mode: ruby -*-
+# vi: set ft=ruby :
+
+# KubeVirt + KubeVirtBMC lab: three Oracle Linux 9 VMs form a kubeadm cluster,
+# KubeVirt adds a hypervisor to it, and two "servers" run as virtual machines on
+# that hypervisor. Each server gets its own virtual BMC (KubeVirtBMC) that is
+# reachable over IPMI and Redfish from outside the cluster, so it can be powered
+# on, reset and booted from removable media the way a physical server is.
+#
+# Prerequisites and usage are described in README.md.
+
+require "fileutils"
+
+LAB_DIR   = File.expand_path(__dir__)
+BOX       = ENV.fetch("KUBEVIRT_LAB_BOX", "generic/oracle9")
+K8S_MINOR = ENV.fetch("KUBEVIRT_LAB_K8S_MINOR", "v1.35")
+CLUSTER   = ENV.fetch("KUBEVIRT_LAB_CLUSTER", "kubevirt-bmc-lab")
+POD_CIDR  = ENV.fetch("KUBEVIRT_LAB_POD_CIDR", "10.244.0.0/16")
+# Flannel is the smallest CNI that needs no BGP session and no operator.
+FLANNEL   = ENV.fetch("KUBEVIRT_LAB_FLANNEL",
+                      "https://github.com/flannel-io/flannel/releases/latest/download/kube-flannel.yml")
+
+# KubeVirt runs QEMU inside the guests, so a guest needs the host CPU's vmx/svm
+# flag and /dev/kvm. host-passthrough is what passes both through; the host must
+# have nested virtualisation enabled (README.md).
+CPU_MODE  = ENV.fetch("KUBEVIRT_LAB_CPU_MODE", "host-passthrough")
+
+KUBEVIRT_VERSION    = ENV.fetch("KUBEVIRT_LAB_KUBEVIRT_VERSION", "v1.10.0")
+KUBEVIRTBMC_VERSION = ENV.fetch("KUBEVIRT_LAB_KUBEVIRTBMC_VERSION", "v0.12.0")
+CDI_VERSION         = ENV.fetch("KUBEVIRT_LAB_CDI_VERSION", "v1.67.0")
+CERTMANAGER_VERSION = ENV.fetch("KUBEVIRT_LAB_CERTMANAGER_VERSION", "v1.21.3")
+LOCALPATH_VERSION   = ENV.fetch("KUBEVIRT_LAB_LOCALPATH_VERSION", "v0.0.38")
+
+# Namespace, virtual machines and BMC credentials of the lab itself. The
+# credentials are lab-only and identical in the Secret and in ./lab.
+NAMESPACE    = ENV.fetch("KUBEVIRT_LAB_NAMESPACE", "bmc-lab")
+VMS          = %w[edge1 edge2]
+BMC_USER     = "admin"
+BMC_PASSWORD = "admin123"
+
+CONTROL_MEMORY = Integer(ENV.fetch("KUBEVIRT_LAB_CONTROL_MEMORY", "4096"))
+WORKER_MEMORY  = Integer(ENV.fetch("KUBEVIRT_LAB_WORKER_MEMORY", "3072"))
+CPUS           = Integer(ENV.fetch("KUBEVIRT_LAB_CPUS", "2"))
+
+# One isolated layer-2 segment for the cluster. Adapter 1 stays on the libvirt
+# management network, which is what gives the VMs internet access for the
+# package repositories and the container images.
+NETWORK        = { name: "kvirt-pub", host_ip: "10.80.1.1" }.freeze
+PUBLIC_NETWORK = "10.80.1.0"
+
+NODES = [
+  { name: "k8s1", ip: "10.80.1.11", mac: "525400C80111", role: "control-plane" },
+  { name: "k8s2", ip: "10.80.1.12", mac: "525400C80112", role: "worker" },
+  { name: "k8s3", ip: "10.80.1.13", mac: "525400C80113", role: "worker" },
+].freeze
+
+CONTROL_PLANE = NODES.first
+
+STAGING      = "/home/vagrant/kubevirt-lab"
+LAB_ROOT_KEY = File.join(LAB_DIR, ".runtime", "lab_root_key")
+
+# Root SSH between the lab nodes: kubeadm joins the workers over SSH, so one
+# shared key pair keeps that bootstrap simple.
+unless File.exist?(LAB_ROOT_KEY)
+  FileUtils.mkdir_p(File.dirname(LAB_ROOT_KEY), mode: 0o700)
+  ok = system("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "kubevirt-lab-root",
+              "-f", LAB_ROOT_KEY)
+  raise "could not generate #{LAB_ROOT_KEY}" unless ok
+end
+
+def mac_with_colons(mac)
+  mac.scan(/../).join(":")
+end
+
+def lab_env(node)
+  {
+    "LAB_NODE"             => node[:name],
+    "LAB_ROLE"             => node[:role],
+    "LAB_IP"               => node[:ip],
+    "LAB_NIC_MAC"          => mac_with_colons(node[:mac]),
+    "LAB_CLUSTER_NAME"     => CLUSTER,
+    "LAB_PUBLIC_NETWORK"   => PUBLIC_NETWORK,
+    "LAB_NODES"            => NODES.map { |n| "#{n[:name]}:#{n[:ip]}" }.join(","),
+    "LAB_CONTROL_PLANE"    => CONTROL_PLANE[:name],
+    "LAB_CONTROL_PLANE_IP" => CONTROL_PLANE[:ip],
+    "LAB_NAMESPACE"        => NAMESPACE,
+    "LAB_VMS"              => VMS.join(","),
+    "LAB_BMC_USER"         => BMC_USER,
+    "LAB_BMC_PASSWORD"     => BMC_PASSWORD,
+    "LAB_POD_CIDR"         => POD_CIDR,
+    "LAB_K8S_MINOR"        => K8S_MINOR,
+    "LAB_FLANNEL_MANIFEST" => FLANNEL,
+    "LAB_KUBEVIRT_VERSION" => KUBEVIRT_VERSION,
+    "LAB_KUBEVIRTBMC_VERSION" => KUBEVIRTBMC_VERSION,
+    "LAB_CDI_VERSION"      => CDI_VERSION,
+    "LAB_CERTMANAGER_VERSION" => CERTMANAGER_VERSION,
+    "LAB_LOCALPATH_VERSION" => LOCALPATH_VERSION,
+    "LAB_STAGING"          => STAGING,
+  }
+end
+
+Vagrant.configure("2") do |config|
+  config.vm.box = BOX
+  config.vm.boot_timeout = 1200
+  # No 9p in the Oracle Linux kernel used by this box: everything is uploaded
+  # with file provisioners.
+  config.vm.synced_folder ".", "/vagrant", disabled: true
+
+  NODES.each do |node|
+    config.vm.define node[:name] do |machine|
+      machine.vm.hostname = node[:name]
+
+      machine.vm.network "private_network",
+        ip: node[:ip], mac: node[:mac], auto_config: false,
+        libvirt__network_name: NETWORK[:name],
+        libvirt__host_ip: NETWORK[:host_ip],
+        libvirt__forward_mode: "none",
+        libvirt__dhcp_enabled: false,
+        bridge_stp: false
+
+      machine.vm.provider :libvirt do |lv|
+        lv.driver = "kvm"
+        lv.memory = node[:role] == "control-plane" ? CONTROL_MEMORY : WORKER_MEMORY
+        lv.cpus = CPUS
+        # Nested virtualisation: without this the guest sees no vmx/svm flag and
+        # KubeVirt has to emulate every instruction.
+        lv.cpu_mode = CPU_MODE
+        lv.graphics_type = "none"
+        lv.video_type = "vga"
+        lv.disk_bus = "virtio"
+        lv.nic_model_type = "virtio"
+      end
+
+      machine.vm.provision "lab-scripts", type: "file",
+        source: "scripts", destination: "#{STAGING}/scripts"
+      machine.vm.provision "lab-manifests", type: "file",
+        source: "manifests", destination: "#{STAGING}/manifests"
+      machine.vm.provision "lab-key", type: "file",
+        source: LAB_ROOT_KEY, destination: "#{STAGING}/lab_root_key"
+
+      env = lab_env(node)
+
+      machine.vm.provision "base", type: "shell",
+        inline: "bash #{STAGING}/scripts/01-base.sh", env: env
+
+      machine.vm.provision "k8s", type: "shell",
+        inline: "bash #{STAGING}/scripts/02-k8s-node.sh", env: env
+
+      # The cluster has to exist before KubeVirt can be installed on it, and the
+      # VMs need both KubeVirt and KubeVirtBMC, so those steps are applied by
+      # ./lab in that order.
+      if node[:name] == CONTROL_PLANE[:name]
+        machine.vm.provision "kubevirt", type: "shell",
+          inline: "bash #{STAGING}/scripts/04-kubevirt.sh", env: env, run: "never"
+        machine.vm.provision "bmc", type: "shell",
+          inline: "bash #{STAGING}/scripts/05-bmc.sh", env: env, run: "never"
+        machine.vm.provision "vms", type: "shell",
+          inline: "bash #{STAGING}/scripts/06-vms.sh", env: env, run: "never"
+      end
+
+      machine.vm.provision "status", type: "shell",
+        inline: "bash #{STAGING}/scripts/07-status.sh", env: env, run: "never"
+
+      # Kept for symmetry with the other labs: the cluster step runs on the
+      # control plane only but is defined on all nodes so ./lab can re-run it
+      # from any of them and get the same "run it on k8s1" error.
+      machine.vm.provision "cluster", type: "shell",
+        inline: "bash #{STAGING}/scripts/03-cluster.sh", env: env, run: "never"
+    end
+  end
+end

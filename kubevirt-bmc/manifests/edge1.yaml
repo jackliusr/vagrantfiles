@@ -1,0 +1,77 @@
+# edge1: one KubeVirt VirtualMachine and the virtual BMC that manages it.
+#
+# The VM is created halted, with a CD-ROM drive that has no volume yet: the BMC
+# attaches the ISO it receives over Redfish to that drive. The BMC is a separate
+# object, so the machine and its out-of-band management have separate lifecycles
+# exactly like a server and the BMC chip on its motherboard.
+---
+apiVersion: kubevirt.io/v1
+kind: VirtualMachine
+metadata:
+  name: edge1
+  namespace: bmc-lab
+  labels:
+    app.kubernetes.io/part-of: kubevirt-bmc-lab
+    lab.kubevirt.io/server: edge1
+spec:
+  # Plugged in, powered off. The BMC is what switches it on.
+  runStrategy: Halted
+  template:
+    metadata:
+      labels:
+        kubevirt.io/domain: edge1
+        lab.kubevirt.io/server: edge1
+    spec:
+      domain:
+        cpu:
+          cores: 1
+        resources:
+          requests:
+            memory: 256Mi
+        devices:
+          disks:
+            - name: root
+              disk:
+                bus: virtio
+            # Empty until the BMC inserts virtual media; SATA is what the
+            # KubeVirtBMC virtual media code expects on the CD-ROM.
+            - name: cdrom
+              cdrom:
+                bus: sata
+          interfaces:
+            - name: default
+              masquerade: {}
+      networks:
+        - name: default
+          pod: {}
+      volumes:
+        - name: root
+          containerDisk:
+            image: quay.io/kubevirt/cirros-container-disk-demo:latest
+---
+apiVersion: bmc.kubevirt.io/v1beta1
+kind: VirtualMachineBMC
+metadata:
+  name: edge1
+  namespace: bmc-lab
+  labels:
+    app.kubernetes.io/part-of: kubevirt-bmc-lab
+    lab.kubevirt.io/server: edge1
+spec:
+  virtualMachineRef:
+    name: edge1
+  authSecretRef:
+    name: bmc-credentials
+  # IPMI is off by default upstream; this lab demonstrates both protocols.
+  ipmi:
+    enabled: true
+  # NodePort puts the BMC on the lab network instead of only inside the cluster,
+  # which is how a physical BMC's dedicated port behaves.
+  service:
+    type: NodePort
+  redfish:
+    virtualMedia:
+      storage:
+        # local-path only provisions filesystem volumes, not raw block ones.
+        storageClassName: local-path
+        volumeMode: Filesystem

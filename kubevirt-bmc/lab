@@ -1,0 +1,358 @@
+#!/usr/bin/env bash
+# Convenience wrapper around the vagrant/kubectl/ipmitool/curl commands of the
+# KubeVirt + KubeVirtBMC lab.
+set -Eeuo pipefail
+
+cd "$(dirname "$(readlink -f "$0")")"
+
+SCRIPTS=/home/vagrant/kubevirt-lab/scripts
+CONTROL=k8s1
+CONTROL_IP=10.80.1.11
+NODES="k8s1 k8s2 k8s3"
+NS=${KUBEVIRT_LAB_NAMESPACE:-bmc-lab}
+VMS="edge1 edge2"
+BMC_USER="admin"
+BMC_PASSWORD="admin123"
+MEDIA_URL=${KUBEVIRT_LAB_MEDIA_URL:-http://tinycorelinux.net/15.x/x86/release/Core-15.0.iso}
+
+usage() {
+  cat <<'EOF'
+Usage: ./lab <command> [args]
+
+  up                   create and provision the three VMs (k8s1-3)
+  cluster              kubeadm control plane, Flannel and the two workers
+  kubevirt             local-path storage, CDI, KubeVirt and virtctl
+  bmc                  cert-manager and the KubeVirtBMC controller
+  vms                  namespace, credentials and the two VMs with their BMCs
+  install              kubevirt + bmc + vms in one go
+  status               cluster, KubeVirt, VM, BMC and endpoint state
+  endpoints            the IPMI and Redfish addresses of every BMC
+  demo                 drive edge1 through its BMC and watch Kubernetes follow
+  media [vm]           insert an ISO over Redfish and boot the VM from it
+  eject [vm]           detach the virtual media again
+  console [vm]         serial console of a running VM (default edge1)
+  ipmi VM ARGS...      ipmitool against one VM's BMC, e.g. ipmi edge1 chassis power status
+  redfish VM METHOD PATH [JSON]
+                       raw Redfish call, e.g. redfish edge1 GET /redfish/v1/Systems/1
+  kubectl [args]       kubectl on k8s1 (default: get nodes -o wide)
+  virtctl [args]       virtctl on k8s1 (default: version)
+  ssh [node]           open a shell on a node (default k8s1)
+  sync                 re-upload scripts/ and manifests/ (provision does this too)
+  provision NODE STEP  re-run one provisioning step (base, k8s, cluster, kubevirt, bmc, vms, status)
+  halt                 stop the VMs, keeping the cluster
+  destroy              destroy the VMs (the cluster and the VMs go with them)
+  clean                destroy the VMs and remove .runtime/
+EOF
+}
+
+die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+step() { printf '\n== %s\n' "$*"; }
+
+guest_sh() { vagrant ssh "$1" -c "sudo bash $SCRIPTS/$2" 2> >(grep -v libvirt_ip_command >&2); }
+
+k() { vagrant ssh "$CONTROL" -c "sudo kubectl $(printf '%q ' "$@")" 2> >(grep -v libvirt_ip_command >&2); }
+
+# control_sh CMD... - runs one command as root on k8s1 with the arguments
+# quoted, so bodies with spaces and quotes survive the extra shell.
+control_sh() {
+  local cmd
+  cmd=$(printf '%q ' "$@")
+  vagrant ssh "$CONTROL" -c "sudo $cmd" 2> >(grep -v libvirt_ip_command >&2)
+}
+
+# bmc_port VM ipmi|redfish -> the NodePort the controller allocated.
+bmc_port() {
+  k -n "$NS" get service "${1}-virtbmc" \
+    -o "jsonpath={.spec.ports[?(@.name==\"$2\")].nodePort}" 2>/dev/null | tr -d '\r'
+}
+
+ipmi() {
+  local vm=$1 port
+  shift
+  port=$(bmc_port "$vm" ipmi)
+  [ -n "$port" ] || die "$vm has no IPMI endpoint; run ./lab vms"
+  control_sh ipmitool -I lanplus -H "$CONTROL_IP" -p "$port" \
+    -U "$BMC_USER" -P "$BMC_PASSWORD" "$@"
+}
+
+redfish() {
+  local vm=$1 method=$2 path=$3 body=${4:-} port url
+  port=$(bmc_port "$vm" redfish)
+  [ -n "$port" ] || die "$vm has no Redfish endpoint; run ./lab vms"
+  url="http://$CONTROL_IP:$port$path"
+  if [ -n "$body" ]; then
+    control_sh curl -sS -X "$method" -u "$BMC_USER:$BMC_PASSWORD" \
+      -H 'Content-Type: application/json' -d "$body" "$url"
+  else
+    control_sh curl -sS -X "$method" -u "$BMC_USER:$BMC_PASSWORD" "$url"
+  fi
+}
+
+# redfish_value VM JQ_EXPR [PATH] - reads one field of a Redfish resource.
+redfish_value() {
+  local vm=$1 expr=$2 path=${3:-/redfish/v1/Systems/1} port
+  port=$(bmc_port "$vm" redfish)
+  [ -n "$port" ] || die "$vm has no Redfish endpoint; run ./lab vms"
+  control_sh bash -c \
+    "curl -sS -u '$BMC_USER:$BMC_PASSWORD' 'http://$CONTROL_IP:$port$path' | jq -r '$expr'"
+}
+
+vmi_phase() {
+  k -n "$NS" get vmi "$1" -o jsonpath='{.status.phase}' 2>/dev/null | tr -d '\r'
+}
+
+# A VMI object appears as soon as KubeVirt accepts the start request; the BMC
+# only reports the machine as on once that VMI is Running.
+wait_vmi_running() {
+  local vm=$1 deadline=$((SECONDS + $2))
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    [ "$(vmi_phase "$vm")" = Running ] && return 0
+    sleep 5
+  done
+  return 1
+}
+
+wait_vmi_absent() {
+  local vm=$1 deadline=$((SECONDS + $2))
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    k -n "$NS" get vmi "$vm" >/dev/null 2>&1 || return 0
+    sleep 5
+  done
+  return 1
+}
+
+# The provisioning scripts and manifests are uploaded when vagrant up runs the
+# file provisioners; this re-uploads them after an edit.
+sync_lab() {
+  local node
+  for node in $NODES; do
+    vagrant upload scripts /home/vagrant/kubevirt-lab/scripts "$node" >/dev/null 2>&1 \
+      || die "could not upload scripts to $node"
+    vagrant upload manifests /home/vagrant/kubevirt-lab/manifests "$node" >/dev/null 2>&1 \
+      || die "could not upload manifests to $node"
+    printf '    %s: scripts and manifests updated\n' "$node"
+  done
+}
+
+wait_datavolumes() {
+  local deadline=$((SECONDS + 900)) phases
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    phases=$(k -n "$NS" get datavolume \
+      -o jsonpath='{range .items[*]}{.status.phase}{"\n"}{end}' 2>/dev/null | tr -d '\r')
+    if [ -n "$phases" ] && ! printf '%s\n' "$phases" | grep -qv '^Succeeded$'; then
+      return 0
+    fi
+    sleep 5
+  done
+  return 1
+}
+
+endpoints() {
+  echo "== virtual BMC endpoints (BMC credentials: $BMC_USER / $BMC_PASSWORD)"
+  local vm ipmi_port redfish_port
+  for vm in $VMS; do
+    ipmi_port=$(bmc_port "$vm" ipmi)
+    redfish_port=$(bmc_port "$vm" redfish)
+    printf '    %-6s IPMI    %s:%s/udp\n' "$vm" "$CONTROL_IP" "${ipmi_port:-?}"
+    printf '    %-6s Redfish http://%s:%s/redfish/v1\n' "" "$CONTROL_IP" "${redfish_port:-?}"
+    printf '    %-6s BMC pod: %s\n\n' "" \
+      "$(k -n "$NS" get pods -l "kubevirt.io/virtualmachinebmc-name=$vm" \
+        --no-headers -o custom-columns=NAME:.metadata.name 2>/dev/null | tr -d '\r' | head -n1)"
+  done
+  echo "    kubectl is not part of this path: a BMC is reached over the network."
+}
+
+demo() {
+  local vm=edge1 other=edge2
+
+  step "1. What Kubernetes knows before the BMC is asked"
+  k -n "$NS" get vm -o wide | sed 's/^/    /'
+  printf '    running virtual machine instances: %s\n' \
+    "$(k -n "$NS" get vmi --no-headers 2>/dev/null | wc -l)"
+
+  step "2. The BMC answers while the server is powered off"
+  ipmi "$vm" chassis power status | sed 's/^/    /'
+  ipmi "$other" chassis power status | sed 's/^/    /'
+
+  step "3. Power $vm on through its BMC"
+  ipmi "$vm" chassis power on | sed 's/^/    /'
+  wait_vmi_running "$vm" 300 || die "$vm did not start; ./lab kubectl -n $NS get pods"
+  ipmi "$vm" chassis power status | sed 's/^/    /'
+  k -n "$NS" get vmi "$vm" -o wide | sed 's/^/    /'
+  printf '    Redfish PowerState of %s: %s\n' "$vm" "$(redfish_value "$vm" .PowerState)"
+
+  step "4. $other did not move: the BMC speaks for one machine"
+  ipmi "$other" chassis power status | sed 's/^/    /'
+  printf '    VMI for %s: %s\n' "$other" \
+    "$(k -n "$NS" get vmi "$other" -o name 2>/dev/null || echo none)"
+
+  step "5. One-shot boot override to PXE, as a provisioning tool would set it"
+  ipmi "$vm" chassis bootdev pxe | sed 's/^/    /'
+  override=$(k -n "$NS" get virtualmachinebmc "$vm" \
+    -o jsonpath='{.status.bootOverride.mode}' 2>/dev/null | tr -d '\r')
+  printf '    %s boot override: %s\n' "$vm" "${override:-none}"
+  printf '    interface bootOrder in the VM template: %s\n' \
+    "$(k -n "$NS" get vm "$vm" -o jsonpath='{.spec.template.spec.domain.devices.interfaces[0].bootOrder}' 2>/dev/null)"
+  ipmi "$vm" chassis bootparam get 5 | sed 's/^/    /'
+
+  step "6. Redfish ForceOff, the hard power button"
+  redfish "$vm" POST /redfish/v1/Systems/1/Actions/ComputerSystem.Reset \
+    '{"ResetType":"ForceOff"}' >/dev/null
+  wait_vmi_absent "$vm" 240 || die "$vm did not stop"
+  ipmi "$vm" chassis power status | sed 's/^/    /'
+  printf '    Redfish PowerState of %s: %s\n' "$vm" "$(redfish_value "$vm" .PowerState)"
+  k -n "$NS" get vm "$vm" -o wide | sed 's/^/    /'
+
+  step "7. Clearing the pending override"
+  ipmi "$vm" chassis bootdev none | sed 's/^/    /'
+  override=$(k -n "$NS" get virtualmachinebmc "$vm" \
+    -o jsonpath='{.status.bootOverride.mode}' 2>/dev/null | tr -d '\r')
+  printf '    %s boot override: %s\n' "$vm" "${override:-none}"
+
+  echo
+  echo "$vm is powered off again, exactly as it was at the start."
+  echo "./lab media $vm shows the other half of a BMC: booting from an ISO it inserted."
+}
+
+media() {
+  local vm=${1:-edge1}
+
+  step "1. Insert $MEDIA_URL into $vm's CD-ROM over Redfish"
+  redfish "$vm" POST /redfish/v1/Managers/BMC/VirtualMedia/CD1/Actions/VirtualMedia.InsertMedia \
+    "{\"Image\":\"$MEDIA_URL\",\"Inserted\":true}" >/dev/null
+  printf '    media: image %s, inserted %s\n' \
+    "$(redfish_value "$vm" .Image /redfish/v1/Managers/BMC/VirtualMedia/CD1)" \
+    "$(redfish_value "$vm" .Inserted /redfish/v1/Managers/BMC/VirtualMedia/CD1)"
+
+  step "2. Wait for CDI to download it into a DataVolume"
+  wait_datavolumes \
+    || die "the DataVolume did not succeed; kubectl -n $NS get dv,describe dv"
+  k -n "$NS" get datavolume,pvc | sed 's/^/    /'
+
+  step "3. Boot $vm from the CD-ROM, once"
+  redfish "$vm" PATCH /redfish/v1/Systems/1 \
+    '{"Boot":{"BootSourceOverrideTarget":"Cd","BootSourceOverrideEnabled":"Once"}}' >/dev/null
+  printf '    boot override: %s\n' \
+    "$(k -n "$NS" get virtualmachinebmc "$vm" -o jsonpath='{.status.bootOverride.mode}' 2>/dev/null | tr -d '\r')"
+
+  step "4. Power it on through the BMC"
+  ipmi "$vm" chassis power on | sed 's/^/    /'
+  wait_vmi_running "$vm" 300 || die "$vm did not start; kubectl -n $NS get pods"
+  k -n "$NS" get vmi "$vm" -o wide | sed 's/^/    /'
+  printf '    disks (name=bootOrder): %s\n' \
+    "$(k -n "$NS" get vmi "$vm" \
+      -o jsonpath='{range .spec.domain.devices.disks[*]}{.name}={.bootOrder}{" "}{end}' 2>/dev/null | tr -d '\r')"
+
+  echo
+  echo "$vm boots the ISO the BMC inserted over the network: the CD-ROM is first"
+  echo "in the boot order and its tray is closed. Tiny Core draws on the emulated"
+  echo "screen, so ./lab console stays quiet; ./lab eject $vm detaches the media."
+}
+
+eject() {
+  local vm=${1:-edge1}
+  redfish "$vm" POST /redfish/v1/Managers/BMC/VirtualMedia/CD1/Actions/VirtualMedia.EjectMedia '{}' >/dev/null
+  echo "virtual media ejected from $vm"
+}
+
+case "${1:-help}" in
+  up)
+    vagrant up --parallel
+    echo
+    if vagrant ssh "$CONTROL" -c "sudo test -f /etc/kubernetes/admin.conf" >/dev/null 2>&1; then
+      echo "The VMs are up and the cluster exists. ./lab status shows where it stands."
+    else
+      echo "The three VMs are prepared. Next: ./lab cluster, then ./lab install"
+      echo "(or ./lab cluster && ./lab install)."
+    fi
+    ;;
+  cluster)
+    guest_sh "$CONTROL" 03-cluster.sh
+    ;;
+  kubevirt)
+    guest_sh "$CONTROL" 04-kubevirt.sh
+    ;;
+  bmc)
+    guest_sh "$CONTROL" 05-bmc.sh
+    ;;
+  vms)
+    guest_sh "$CONTROL" 06-vms.sh
+    ;;
+  install)
+    "${BASH_SOURCE[0]}" kubevirt
+    "${BASH_SOURCE[0]}" bmc
+    "${BASH_SOURCE[0]}" vms
+    ;;
+  status)
+    for node in $NODES; do
+      guest_sh "$node" 07-status.sh
+      echo
+    done
+    ;;
+  endpoints)
+    endpoints
+    ;;
+  demo)
+    demo
+    ;;
+  media)
+    media "${2:-edge1}"
+    ;;
+  eject)
+    eject "${2:-edge1}"
+    ;;
+  console)
+    vagrant ssh "$CONTROL" -c "sudo virtctl console -n $NS ${2:-edge1}" \
+      2> >(grep -v libvirt_ip_command >&2)
+    ;;
+  ipmi)
+    [ $# -ge 3 ] || { usage; exit 2; }
+    vm=$2
+    shift 2
+    ipmi "$vm" "$@"
+    ;;
+  redfish)
+    [ $# -ge 4 ] || { usage; exit 2; }
+    redfish "$2" "$3" "$4" "${5:-}"
+    echo
+    ;;
+  kubectl)
+    shift
+    [ $# -gt 0 ] || set -- get nodes -o wide
+    k "$@"
+    ;;
+  virtctl)
+    shift
+    [ $# -gt 0 ] || set -- version
+    control_sh virtctl "$@"
+    ;;
+  ssh)
+    vagrant ssh "${2:-$CONTROL}"
+    ;;
+  sync)
+    sync_lab
+    ;;
+  provision)
+    [ $# -ge 3 ] || { usage; exit 2; }
+    sync_lab
+    vagrant provision "$2" --provision-with "$3"
+    ;;
+  halt)
+    vagrant halt
+    ;;
+  destroy)
+    vagrant destroy -f
+    ;;
+  clean)
+    vagrant destroy -f
+    rm -rf .runtime
+    echo "cluster and lab key removed"
+    ;;
+  help | -h | --help)
+    usage
+    ;;
+  *)
+    usage
+    exit 2
+    ;;
+esac
