@@ -1,0 +1,255 @@
+#!/usr/bin/env bash
+# Convenience wrapper around the vagrant/ceph/kubectl commands of the CephFS +
+# Kubernetes lab.
+set -Eeuo pipefail
+
+cd "$(dirname "$(readlink -f "$0")")"
+
+SCRIPTS=/home/vagrant/k8s-cephfs-lab/scripts
+CEPH_SERVERS="ceph1 ceph2 ceph3"
+K8S_SERVERS="k8s1 k8s2 k8s3"
+FS=${CEPH_K8S_LAB_FS:-cephfs}
+SUBVOL=csi
+NS=cephfs-demo
+DEPLOYMENT=web
+PVC=cephfs-data
+SC=cephfs-sc
+APP_NS=cephfs-app
+APP_DEPLOYMENT=web
+APP_PVC=cephfs-app-data
+
+usage() {
+  cat <<'EOF'
+Usage: ./lab <command> [args]
+
+  up                   create and provision the VMs (ceph1-3, k8s1-3)
+  ceph                 bootstrap Ceph, OSDs, MDS pair, CephFS and the CSI user
+  cluster              kubeadm control plane, Flannel and the two workers
+  csi                  deploy the CephFS CSI driver and its StorageClass
+  storage              create the namespace, the PVC and the Deployment
+  install              ceph + cluster + csi + storage in one go
+  status               cluster, CSI, storage and mount state on every node
+  demo                 prove one CephFS subvolume is shared by pods on three nodes
+  kubectl [args]       kubectl on k8s1 (default: get nodes -o wide)
+  ceph-cli [args]      run a ceph command on ceph1 (default: -s)
+  shell [cmd]          a cephadm shell on ceph1, where the ceph CLI lives
+  ssh [node]           open a shell on a node (default k8s1)
+  provision NODE STEP  re-run one provisioning step (base, ceph, k8s,
+                       ceph-cluster, k8s-cluster, csi, storage, status)
+  halt                 stop the VMs, keeping both clusters and the storage
+  destroy              destroy the VMs (both clusters go with them)
+  clean                destroy the VMs and remove .runtime/
+EOF
+}
+
+guest_sh()  { vagrant ssh "$1" -c "sudo bash $SCRIPTS/$2" 2> >(grep -v libvirt_ip_command >&2); }
+
+k() { vagrant ssh k8s1 -c "sudo kubectl $(printf '%q ' "$@")" 2> >(grep -v libvirt_ip_command >&2); }
+
+# Run a snippet as root on a node with the snippet on stdin, which keeps the
+# quoting of the demo commands readable.
+on() { vagrant ssh "$1" -c "sudo bash -s" 2>/dev/null; }
+
+demo() {
+  local pods pod first last file pv
+
+  mapfile -t pods < <(k -n "$NS" get pods -l "app=$DEPLOYMENT" \
+    --no-headers -o custom-columns=NAME:.metadata.name 2>/dev/null | tr -d '\r' | awk 'NF { print $1 }')
+  if [ "${#pods[@]}" -lt 3 ]; then
+    echo "ERROR: expected 3 running pods, found ${#pods[@]} - run ./lab storage first" >&2
+    exit 1
+  fi
+
+  echo "== dynamic provisioning: a PVC, a StorageClass and a CSI volume"
+  k get storageclass "$SC" | sed 's/^/    /'
+  k -n "$NS" get pvc "$PVC" -o wide | sed 's/^/    /'
+  pv=$(k -n "$NS" get pvc "$PVC" -o jsonpath='{.spec.volumeName}' 2>/dev/null | tr -d '\r')
+  [ -n "$pv" ] && k get pv "$pv" | sed 's/^/    /'
+  echo "    mounter: $(k get storageclass "$SC" -o jsonpath='{.parameters.mounter}' 2>/dev/null | tr -d '\r')"
+
+  echo
+  echo "== one replica per node, one CephFS subvolume"
+  k -n "$NS" get pods -l "app=$DEPLOYMENT" -o wide | sed 's/^/    /'
+
+  echo
+  echo "== the same directory as seen from every pod"
+  for pod in "${pods[@]}"; do
+    echo "    $pod:"
+    k -n "$NS" exec "$pod" -c nginx -- ls -1 /usr/share/nginx/html 2>/dev/null | tr -d '\r' | sed 's/^/      /'
+  done
+
+  echo
+  echo "== write through one pod, read through another"
+  first=${pods[0]}
+  last=${pods[${#pods[@]}-1]}
+  file="shared-$(date +%s).txt"
+  k -n "$NS" exec "$first" -c nginx -- sh -c "date -u +%FT%TZ > /usr/share/nginx/html/$file"
+  echo "    $first wrote $file"
+  echo "    $last reads it: $(k -n "$NS" exec "$last" -c nginx -- cat "/usr/share/nginx/html/$file" 2>/dev/null | tr -d '\r')"
+  echo "    $first inode: $(k -n "$NS" exec "$first" -c nginx -- stat -c %i "/usr/share/nginx/html/$file" 2>/dev/null | tr -d '\r')"
+  echo "    $last  inode: $(k -n "$NS" exec "$last" -c nginx -- stat -c %i "/usr/share/nginx/html/$file" 2>/dev/null | tr -d '\r')"
+
+  echo
+  echo "== the filesystem behind the pods"
+  k -n "$NS" exec "$first" -c nginx -- df -h /usr/share/nginx/html 2>/dev/null | tr -d '\r' | sed 's/^/    /'
+
+  echo
+  echo "== a separate namespace ($APP_NS) sharing the same CephFS subvolume through a static PV"
+  k -n "$APP_NS" get pvc "$APP_PVC" -o wide 2>/dev/null | sed 's/^/    /'
+  local app_pv
+  app_pv=$(k -n "$APP_NS" get pvc "$APP_PVC" -o jsonpath='{.spec.volumeName}' 2>/dev/null | tr -d '\r')
+  if [ -n "$app_pv" ]; then
+    k get pv "$app_pv" -o jsonpath='    static PV {.metadata.name}: rootPath {.spec.csi.volumeAttributes.rootPath}, mounter {.spec.csi.volumeAttributes.mounter}{"\n"}' 2>/dev/null | tr -d '\r'
+  fi
+  k -n "$APP_NS" get pods -l "app=$APP_DEPLOYMENT" -o wide 2>/dev/null | sed 's/^/    /'
+  local app_pod first_inode app_inode
+  app_pod=$(k -n "$APP_NS" get pods -l "app=$APP_DEPLOYMENT" \
+    --no-headers -o custom-columns=NAME:.metadata.name 2>/dev/null |
+    tr -d '\r' | awk 'NF && !seen++ { print $1 }')
+  first_inode=$(k -n "$NS" exec "$first" -c nginx -- stat -c %i "/usr/share/nginx/html/$file" 2>/dev/null | tr -d '\r')
+  if [ -n "$app_pod" ]; then
+    echo "    $app_pod serves: $(k -n "$APP_NS" exec "$app_pod" -c nginx -- cat /usr/share/nginx/html/index.html 2>/dev/null | tr -d '\r')"
+    if k -n "$APP_NS" exec "$app_pod" -c nginx -- test -e "/usr/share/nginx/html/$file" 2>/dev/null; then
+      app_inode=$(k -n "$APP_NS" exec "$app_pod" -c nginx -- stat -c %i "/usr/share/nginx/html/$file" 2>/dev/null | tr -d '\r')
+      echo "    $app_pod reads $file: $(k -n "$APP_NS" exec "$app_pod" -c nginx -- cat "/usr/share/nginx/html/$file" 2>/dev/null | tr -d '\r')"
+      echo "    $NS inode: $first_inode, $APP_NS inode: $app_inode"
+      if [ "$first_inode" != "$app_inode" ]; then
+        echo "    ERROR: the inodes differ - the two namespaces are not on the same subvolume"
+      else
+        echo "    same inode in both namespaces: one shared CephFS subvolume"
+      fi
+      k -n "$APP_NS" exec "$app_pod" -c nginx -- rm -f "/usr/share/nginx/html/$file" >/dev/null 2>&1 || true
+      if k -n "$NS" exec "$last" -c nginx -- test -e "/usr/share/nginx/html/$file" 2>/dev/null; then
+        echo "    ERROR: $file is still visible in $NS after removing it in $APP_NS"
+      else
+        echo "    $file removed through $APP_NS is gone from $NS as well"
+      fi
+    else
+      echo "    ERROR: $file written in $NS is not visible in $APP_NS"
+      k -n "$NS" exec "$last" -c nginx -- rm -f "/usr/share/nginx/html/$file" >/dev/null 2>&1 || true
+    fi
+  else
+    echo "    no pod in $APP_NS yet - run ./lab storage"
+    k -n "$NS" exec "$last" -c nginx -- rm -f "/usr/share/nginx/html/$file" >/dev/null 2>&1 || true
+  fi
+
+  echo
+  echo "== CephFS side: the shared subvolume and the quota ceph-csi applied"
+  on ceph1 <<EOS | tr -d '\r' | sed 's/^/    /'
+set -e
+ceph fs subvolume ls "$FS" --group_name "$SUBVOL" --format json | python3 -c '
+import json, subprocess, sys
+raw = json.load(sys.stdin)
+subs = raw if isinstance(raw, list) else raw.get("subvolumes", [])
+names = sorted(s["name"] if isinstance(s, dict) else s for s in subs)
+if not names:
+    print("no subvolumes in group $SUBVOL yet")
+for name in names:
+    info = json.loads(subprocess.check_output(
+        ["ceph", "fs", "subvolume", "info", "$FS", name,
+         "--group_name", "$SUBVOL", "--format", "json"]))
+    quota = info.get("bytes_quota", info.get("quota", "?"))
+    print("%s: path %s, quota %s bytes" % (name, info.get("path", "?"), quota))
+'
+EOS
+
+  echo
+  echo "== ceph-fuse mounts on the Kubernetes nodes (staging globalmount + pod bind mount, created by the CSI node plugin)"
+  local node mounts
+  for node in $K8S_SERVERS; do
+    mounts=$(vagrant ssh "$node" -c "mount 2>/dev/null | grep -c 'type fuse.ceph-fuse' || true" 2>/dev/null | tr -d '\r')
+    echo "    $node: ${mounts:-0} ceph-fuse mount(s)"
+  done
+
+  echo
+  echo "    ($file removed again)"
+}
+
+case "${1:-help}" in
+  up)
+    vagrant up --parallel
+    echo
+    if vagrant ssh k8s1 -c "sudo test -f /etc/kubernetes/admin.conf" >/dev/null 2>&1; then
+      echo "The VMs are up and the Kubernetes cluster exists. ./lab status shows where it"
+      echo "stands; ./lab csi and ./lab storage recreate the CSI driver and workload."
+    elif vagrant ssh ceph1 -c "sudo test -f /etc/ceph/ceph.conf" >/dev/null 2>&1; then
+      echo "The VMs are up and the Ceph cluster exists. Next: ./lab cluster, ./lab csi, ./lab storage."
+    else
+      echo "The six VMs are prepared. Next: ./lab ceph, ./lab cluster, ./lab csi, ./lab storage"
+      echo "(or ./lab install for all four)."
+    fi
+    ;;
+  ceph)
+    guest_sh ceph1 03-ceph-cluster.sh
+    ;;
+  cluster)
+    guest_sh k8s1 04-k8s-cluster.sh
+    ;;
+  csi)
+    guest_sh k8s1 05-csi.sh
+    ;;
+  storage)
+    guest_sh k8s1 06-storage.sh
+    ;;
+  install)
+    "${BASH_SOURCE[0]}" ceph
+    "${BASH_SOURCE[0]}" cluster
+    "${BASH_SOURCE[0]}" csi
+    "${BASH_SOURCE[0]}" storage
+    ;;
+  status)
+    for node in $CEPH_SERVERS $K8S_SERVERS; do
+      guest_sh "$node" 07-status.sh
+      echo
+    done
+    ;;
+  demo)
+    demo
+    ;;
+  kubectl)
+    shift
+    [ $# -gt 0 ] || set -- get nodes -o wide
+    k "$@"
+    ;;
+  ceph-cli)
+    shift
+    [ $# -gt 0 ] || set -- -s
+    vagrant ssh ceph1 -c "sudo ceph $(printf '%q ' "$@")" 2> >(grep -v libvirt_ip_command >&2)
+    ;;
+  shell)
+    shift
+    # cephadm shell already separates the command with --, so ./lab shell -- ceph -s
+    # and ./lab shell ceph -s both work.
+    [ "${1:-}" = "--" ] && shift
+    if [ $# -gt 0 ]; then
+      vagrant ssh ceph1 -c "sudo cephadm shell -- $(printf '%q ' "$@")"
+    else
+      vagrant ssh ceph1 -c "sudo cephadm shell"
+    fi
+    ;;
+  ssh)
+    vagrant ssh "${2:-k8s1}"
+    ;;
+  provision)
+    [ $# -ge 3 ] || { usage; exit 2; }
+    vagrant provision "$2" --provision-with "$3"
+    ;;
+  halt)
+    vagrant halt
+    ;;
+  destroy)
+    vagrant destroy -f
+    ;;
+  clean)
+    vagrant destroy -f
+    rm -rf .runtime
+    echo "clusters and lab key removed"
+    ;;
+  help | -h | --help)
+    usage
+    ;;
+  *)
+    usage
+    exit 2
+    ;;
+esac

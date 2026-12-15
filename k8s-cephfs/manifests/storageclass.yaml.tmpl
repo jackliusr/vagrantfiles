@@ -1,0 +1,26 @@
+# Dynamic CephFS provisioning: a PVC that names this class makes the ceph-csi
+# controller create a CephFS subvolume under /volumes/__SUBVOLUME_GROUP__ and a
+# PersistentVolume pointing at it. CephFS enforces the PVC size as a subvolume
+# quota.
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: cephfs-sc
+provisioner: cephfs.csi.ceph.com
+parameters:
+  clusterID: "__CLUSTER_ID__"
+  fsName: "__FS_NAME__"
+  # The Oracle Linux 9 kernel client cannot read Squid's default aes256k CephX
+  # keys, so the node plugin mounts through ceph-fuse inside the ceph-csi image.
+  mounter: fuse
+  csi.storage.k8s.io/provisioner-secret-name: csi-cephfs-secret
+  csi.storage.k8s.io/provisioner-secret-namespace: ceph-csi
+  csi.storage.k8s.io/controller-expand-secret-name: csi-cephfs-secret
+  csi.storage.k8s.io/controller-expand-secret-namespace: ceph-csi
+  csi.storage.k8s.io/controller-publish-secret-name: csi-cephfs-secret
+  csi.storage.k8s.io/controller-publish-secret-namespace: ceph-csi
+  csi.storage.k8s.io/node-stage-secret-name: csi-cephfs-secret
+  csi.storage.k8s.io/node-stage-secret-namespace: ceph-csi
+reclaimPolicy: Delete
+allowVolumeExpansion: true
+volumeBindingMode: Immediate

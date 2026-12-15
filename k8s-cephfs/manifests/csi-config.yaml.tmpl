@@ -1,0 +1,19 @@
+# Ceph CSI cluster configuration. The clusterID is the Ceph fsid, so it stays
+# stable for the lifetime of the cluster; the monitor list and the subvolume
+# group come from the Ceph cluster that ./lab ceph built.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ceph-csi-config
+  namespace: ceph-csi
+data:
+  config.json: |-
+    [
+      {
+        "clusterID": "__CLUSTER_ID__",
+        "monitors": __MONITORS_JSON__,
+        "cephFS": {
+          "subvolumeGroup": "__SUBVOLUME_GROUP__"
+        }
+      }
+    ]

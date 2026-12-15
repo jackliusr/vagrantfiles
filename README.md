@@ -15,6 +15,7 @@ common commands in a `./lab` helper.
 | [rhel-ha-oracle](rhel-ha-oracle/) | Two-node Red Hat HA cluster (Pacemaker + Corosync + `pcs`) with SBD fencing and an Oracle 19c single instance on shared iSCSI storage | libvirt/QEMU, `generic/oracle8` | Bundled shell steps `01`–`07` via `./lab` |
 | [vcs-oracle](vcs-oracle/) | Two-node Veritas InfoScale (VCS) cluster with VXFEN I/O fencing and an Oracle 19c single instance on PR-capable iSCSI LUNs | libvirt/QEMU, `generic/oracle8` | Bundled shell steps `01`–`08` via `./lab` |
 | [cephfs](cephfs/) | Ceph File System cluster lab: three nodes with three monitors, two managers, six OSDs and an active/standby MDS pair serving one CephFS volume to two client VMs | libvirt/QEMU, `generic/oracle9` | Bundled shell steps `01`–`04` via `./lab` |
+| [k8s-cephfs](k8s-cephfs/) | CephFS + Kubernetes lab: a three-node Ceph cluster (three mons, two mgrs, six OSDs, active/standby MDS) and a three-node `kubeadm` cluster consuming CephFS through the ceph-csi driver, dynamic StorageClass provisioning and a three-replica ReadWriteMany Deployment | libvirt/QEMU, `generic/oracle9` | Bundled shell steps via `./lab` |
 | [k8s-nfs](k8s-nfs/) | Three-node `kubeadm` cluster (one control plane, two workers, Flannel) plus an NFS server that exports one directory to those nodes only, consumed through a static PV/PVC by a three-replica Deployment | libvirt/QEMU, `generic/oracle9` | Bundled shell steps via `./lab` |
 | [kubevirt-bmc](kubevirt-bmc/) | KubeVirt lab: a `kubeadm` cluster with KubeVirt, CDI and two virtual machines that each have their own KubeVirtBMC, driven over IPMI and Redfish from outside the cluster | libvirt/QEMU, `generic/oracle9` | Bundled shell steps via `./lab` |
 | [multikernel](multikernel/) | Multikernel lab: one VM boots a multikernel host, sets aside a pool of CPUs and memory, and runs three more Linux kernels side by side, each with a container image as its root filesystem | libvirt/QEMU, `cloud-image/ubuntu-24.04` | Bundled shell steps via `./lab` |
@@ -48,13 +49,15 @@ separate step.
   so they are **not** in this repository. Missing media only skips the matching
   provisioning step, so `vagrant up` still produces working nodes.
 
-`cephfs`, `k8s-nfs` and `kubevirt-bmc` have no host-side storage to set up and
-need no sudo on the host, but their guests do need internet access: the Ceph
-RPMs come from `download.ceph.com` and cephadm pulls the Ceph container image
-from `quay.io`, while the Kubernetes labs install `containerd.io` and kubeadm
-from `download.docker.com` and `pkgs.k8s.io` and pull images from
-`registry.k8s.io`, `quay.io`, `gcr.io` and Docker Hub.
+`cephfs`, `k8s-cephfs`, `k8s-nfs` and `kubevirt-bmc` have no host-side storage
+to set up and need no sudo on the host, but their guests do need internet
+access: the Ceph RPMs come from `download.ceph.com` and cephadm pulls the Ceph
+container image from `quay.io`, while the Kubernetes labs install
+`containerd.io` and kubeadm from `download.docker.com` and `pkgs.k8s.io` and
+pull images from `registry.k8s.io`, `quay.io`, `gcr.io` and Docker Hub, and the
+CephFS CSI lab pulls the ceph-csi images from `quay.io`.
 See [cephfs/README.md](cephfs/README.md) for the 16 GB / 40 GB sizing,
+[k8s-cephfs/README.md](k8s-cephfs/README.md) for the 19 GB / 60 GB one,
 [k8s-nfs/README.md](k8s-nfs/README.md) for the 9 GB / 40 GB one and
 [kubevirt-bmc/README.md](kubevirt-bmc/README.md) for the 11 GB one and its
 nested-virtualisation requirement.
@@ -152,6 +155,37 @@ cd k8s-nfs
 ```
 
 `./lab install` runs `nfs`, `cluster` and `storage` in order.
+
+### k8s-cephfs
+
+CephFS consumed by Kubernetes the way it is consumed in production: through the
+**ceph-csi** driver. Three Oracle Linux 9 VMs run the Ceph cluster (three
+monitors, two managers, six OSDs and an active/standby MDS pair serving the
+`cephfs` file system with a `csi` subvolume group and a least-privilege
+`client.csi-cephfs` CephX user), and three more VMs run a `kubeadm` cluster
+with Flannel. `./lab csi` deploys the ceph-csi v3.18.2 CephFS controller
+Deployment and node-plugin DaemonSet, the ConfigMaps and Secret it needs and a
+StorageClass whose `mounter: fuse` works around the Oracle Linux 9 kernel's
+lack of Squid's default `aes256k` CephX keys. A PVC dynamically provisions one
+CephFS subvolume (2 GiB quota); a second namespace (`cephfs-app`) binds a static
+PV to that same subvolume, and both namespaces run a three-replica Deployment
+mounting it `ReadWriteMany` on every node.
+
+```bash
+cd k8s-cephfs
+./lab up        # six provisioned VMs (ceph1-3, k8s1-3)
+./lab ceph      # Ceph cluster, CephFS, CSI subvolume group and CephX user
+./lab cluster   # kubeadm init, Flannel, join k8s2 and k8s3
+./lab csi       # ceph-csi CephFS driver, ConfigMaps, Secret, StorageClass
+./lab storage   # two namespaces sharing one CephFS subvolume, each with a three-replica Deployment
+./lab status    # Ceph, Kubernetes, CSI, PV/PVC and mount state
+./lab demo      # shared file across pods, subvolume quota, ceph-fuse mounts
+```
+
+`./lab install` runs `ceph`, `cluster`, `csi` and `storage` in order, and
+`./lab ceph-cli -s` runs a ceph command on `ceph1`. The dashboard is at
+`https://10.90.1.11:8443`; see [k8s-cephfs/README.md](k8s-cephfs/README.md)
+for the storage chain, the CSI configuration and the troubleshooting.
 
 ## Virtualisation lab (libvirt)
 
@@ -311,8 +345,8 @@ Additions are updated only when the host is Windows.
 * The Oracle cluster labs use `generic/oracle8` (Oracle Linux 8.9) by default;
   the Oracle 19c base release cannot be built on Oracle Linux 9 (glibc 2.34).
   The `cephfs` lab uses `generic/oracle9` because the current Ceph packages
-  (`cephadm`, `ceph-common`) are only built for EL9, and `k8s-nfs` and
-  `kubevirt-bmc` use the same box so the three EL9 labs share one image.
+  (`cephadm`, `ceph-common`) are only built for EL9, and `k8s-cephfs`,
+  `k8s-nfs` and `kubevirt-bmc` use the same box so the EL9 labs share one image.
 * `multikernel` is the only lab that runs on Ubuntu: the multikernel packages
   are built against glibc 2.38, which the Oracle Linux 8/9 boxes do not have.
   It asks libvirt for a 12 GB VM with a 40 GB disk, and its pool and kernels

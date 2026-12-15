@@ -1,0 +1,11 @@
+# The ceph-csi v3.18 manifests mount this ConfigMap in both the controller and
+# the node plugin. Encryption is not used in this lab, so the configuration is
+# empty.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ceph-csi-encryption-kms-config
+  namespace: ceph-csi
+data:
+  config.json: |-
+    {}

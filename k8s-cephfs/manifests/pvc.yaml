@@ -1,0 +1,18 @@
+# Dynamically provisioned CephFS volume: the StorageClass drives the ceph-csi
+# controller, which creates a subvolume with a 2 GiB quota in the CephFS file
+# system. ReadWriteMany is the access mode CephFS provides to several pods on
+# several nodes at once.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: cephfs-data
+  namespace: cephfs-demo
+  labels:
+    app.kubernetes.io/part-of: cephfs-demo
+spec:
+  accessModes:
+    - ReadWriteMany
+  storageClassName: cephfs-sc
+  resources:
+    requests:
+      storage: 2Gi

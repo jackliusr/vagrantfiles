@@ -1,0 +1,214 @@
+# -*- mode: ruby -*-
+# vi: set ft=ruby :
+
+# CephFS + Kubernetes lab: three Oracle Linux 9 VMs run a Ceph cluster (three
+# monitors, two managers, six OSDs on two local disks each and an active/standby
+# MDS pair) and a second three-node kubeadm cluster consumes a CephFS file
+# system through the ceph-csi CephFS driver. The StorageClass provisions CephFS
+# subvolumes dynamically for PersistentVolumeClaims, and a three-replica
+# Deployment mounts the same ReadWriteMany volume on every Kubernetes node.
+#
+# Prerequisites and usage are described in README.md.
+
+require "fileutils"
+
+LAB_DIR  = File.expand_path(__dir__)
+BOX      = ENV.fetch("CEPH_K8S_LAB_BOX", "generic/oracle9")
+K8S_MINOR = ENV.fetch("CEPH_K8S_LAB_MINOR", "v1.37")
+CLUSTER  = ENV.fetch("CEPH_K8S_LAB_CLUSTER", "ceph-k8s-lab")
+POD_CIDR = ENV.fetch("CEPH_K8S_LAB_POD_CIDR", "10.244.0.0/16")
+# Flannel is the smallest CNI that needs no BGP session and no operator.
+FLANNEL  = ENV.fetch("CEPH_K8S_LAB_FLANNEL",
+                     "https://github.com/flannel-io/flannel/releases/latest/download/kube-flannel.yml")
+FS_NAME  = ENV.fetch("CEPH_K8S_LAB_FS", "cephfs")
+SUBVOL_GROUP = "csi"
+RELEASE  = ENV.fetch("CEPH_K8S_LAB_CEPH_RELEASE", "squid")
+# The upstream download server is slow from some networks; any mirror of
+# download.ceph.com works, e.g. https://mirrors.tuna.tsinghua.edu.cn/ceph
+MIRROR   = ENV.fetch("CEPH_K8S_LAB_CEPH_MIRROR", "https://download.ceph.com")
+# Empty means "whatever image matches the cephadm version", which is the sane
+# default: cephadm refuses to manage daemons from a mismatched release.
+IMAGE    = ENV.fetch("CEPH_K8S_LAB_CEPH_IMAGE", "")
+DASH_PASS = ENV.fetch("CEPH_K8S_LAB_DASHBOARD_PASSWORD", "Ceph12345")
+CEPH_MEMORY = Integer(ENV.fetch("CEPH_K8S_LAB_MEMORY", "4096"))
+CONTROL_MEMORY = Integer(ENV.fetch("CEPH_K8S_LAB_CONTROL_MEMORY", "3072"))
+WORKER_MEMORY  = Integer(ENV.fetch("CEPH_K8S_LAB_WORKER_MEMORY", "2048"))
+CPUS     = Integer(ENV.fetch("CEPH_K8S_LAB_CPUS", "2"))
+OSD_DISKS = Integer(ENV.fetch("CEPH_K8S_LAB_OSD_DISKS", "2"))
+OSD_DISK_SIZE = ENV.fetch("CEPH_K8S_LAB_OSD_DISK_SIZE", "8G")
+
+NAMESPACE     = "cephfs-demo"
+CSI_NAMESPACE = "ceph-csi"
+DEPLOYMENT    = "web"
+PVC           = "cephfs-data"
+SC            = "cephfs-sc"
+APP_NAMESPACE = "cephfs-app"
+APP_DEPLOYMENT = "web"
+APP_PVC       = "cephfs-app-data"
+APP_PV        = "cephfs-app-shared"
+
+# One isolated layer-2 segment shared by the Ceph servers and the Kubernetes
+# nodes. Adapter 1 stays on the libvirt management network, which gives the VMs
+# internet access for the package repositories and the container images.
+NETWORK        = { name: "ceph-k8s-pub", host_ip: "10.90.1.1" }.freeze
+PUBLIC_NETWORK = "10.90.1.0"
+
+CEPH_NODES = [
+  { name: "ceph1", ip: "10.90.1.11", mac: "525400C90111", role: "ceph" },
+  { name: "ceph2", ip: "10.90.1.12", mac: "525400C90112", role: "ceph" },
+  { name: "ceph3", ip: "10.90.1.13", mac: "525400C90113", role: "ceph" },
+].freeze
+
+K8S_NODES = [
+  { name: "k8s1", ip: "10.90.1.21", mac: "525400C90121", role: "control-plane" },
+  { name: "k8s2", ip: "10.90.1.22", mac: "525400C90122", role: "worker" },
+  { name: "k8s3", ip: "10.90.1.23", mac: "525400C90123", role: "worker" },
+].freeze
+
+CEPH_BOOTSTRAP = CEPH_NODES.first
+CONTROL_PLANE  = K8S_NODES.first
+
+STAGING      = "/home/vagrant/k8s-cephfs-lab"
+LAB_ROOT_KEY = File.join(LAB_DIR, ".runtime", "lab_root_key")
+
+# Root SSH between all six lab nodes: cephadm fans out from ceph1, kubeadm joins
+# the workers over SSH, and k8s1 fetches the Ceph fsid, monitor list and CSI key
+# from ceph1 when it deploys the CephFS CSI driver.
+unless File.exist?(LAB_ROOT_KEY)
+  FileUtils.mkdir_p(File.dirname(LAB_ROOT_KEY), mode: 0o700)
+  ok = system("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "ceph-k8s-lab-root",
+              "-f", LAB_ROOT_KEY)
+  raise "could not generate #{LAB_ROOT_KEY}" unless ok
+end
+
+def mac_with_colons(mac)
+  mac.scan(/../).join(":")
+end
+
+def lab_env(node)
+  {
+    "LAB_NODE"               => node[:name],
+    "LAB_ROLE"               => node[:role],
+    "LAB_IP"                 => node[:ip],
+    "LAB_NIC_MAC"            => mac_with_colons(node[:mac]),
+    "LAB_CLUSTER_NAME"       => CLUSTER,
+    "LAB_FS_NAME"            => FS_NAME,
+    "LAB_CSI_SUBVOLUME_GROUP" => SUBVOL_GROUP,
+    "LAB_NAMESPACE"          => NAMESPACE,
+    "LAB_CSI_NAMESPACE"      => CSI_NAMESPACE,
+    "LAB_DEPLOYMENT"         => DEPLOYMENT,
+    "LAB_PVC"                => PVC,
+    "LAB_SC"                 => SC,
+    "LAB_APP_NAMESPACE"      => APP_NAMESPACE,
+    "LAB_APP_DEPLOYMENT"     => APP_DEPLOYMENT,
+    "LAB_APP_PVC"            => APP_PVC,
+    "LAB_APP_PV"             => APP_PV,
+    "LAB_PUBLIC_NETWORK"     => PUBLIC_NETWORK,
+    "LAB_CEPH_NODES"         => CEPH_NODES.map { |n| "#{n[:name]}:#{n[:ip]}" }.join(","),
+    "LAB_K8S_NODES"          => K8S_NODES.map { |n| "#{n[:name]}:#{n[:ip]}" }.join(","),
+    "LAB_BOOTSTRAP_HOST"     => CEPH_BOOTSTRAP[:name],
+    "LAB_BOOTSTRAP_IP"       => CEPH_BOOTSTRAP[:ip],
+    "LAB_CONTROL_PLANE"      => CONTROL_PLANE[:name],
+    "LAB_CONTROL_PLANE_IP"   => CONTROL_PLANE[:ip],
+    "LAB_CEPH_RELEASE"       => RELEASE,
+    "LAB_CEPH_MIRROR"        => MIRROR,
+    "LAB_IMAGE"              => IMAGE,
+    "LAB_DASHBOARD_PASSWORD" => DASH_PASS,
+    "LAB_OSD_DISKS"          => OSD_DISKS.to_s,
+    "LAB_K8S_MINOR"          => K8S_MINOR,
+    "LAB_POD_CIDR"           => POD_CIDR,
+    "LAB_FLANNEL_MANIFEST"   => FLANNEL,
+    "LAB_STAGING"            => STAGING,
+  }
+end
+
+Vagrant.configure("2") do |config|
+  config.vm.box = BOX
+  config.vm.boot_timeout = 1200
+  # No 9p in the Oracle Linux kernel used by this box: everything is uploaded
+  # with file provisioners.
+  config.vm.synced_folder ".", "/vagrant", disabled: true
+
+  (CEPH_NODES + K8S_NODES).each do |node|
+    config.vm.define node[:name] do |machine|
+      machine.vm.hostname = node[:name]
+
+      machine.vm.network "private_network",
+        ip: node[:ip], mac: node[:mac], auto_config: false,
+        libvirt__network_name: NETWORK[:name],
+        libvirt__host_ip: NETWORK[:host_ip],
+        libvirt__forward_mode: "none",
+        libvirt__dhcp_enabled: false,
+        bridge_stp: false
+
+      machine.vm.provider :libvirt do |lv|
+        lv.driver = "kvm"
+        if node[:role] == "ceph"
+          # A monitor, a manager, an MDS and two OSDs fit comfortably in 4 GB.
+          lv.memory = CEPH_MEMORY
+          lv.cpus = CPUS
+        elsif node[:role] == "control-plane"
+          # The API server, etcd, the CNI and one ceph-csi provisioner replica.
+          lv.memory = CONTROL_MEMORY
+          lv.cpus = CPUS
+        else
+          # The kubelet, the CNI, the CSI node plugin and one nginx pod.
+          lv.memory = WORKER_MEMORY
+          lv.cpus = CPUS
+        end
+        lv.graphics_type = "none"
+        lv.video_type = "vga"
+        lv.disk_bus = "virtio"
+        lv.nic_model_type = "virtio"
+
+        # The OSD disks are the lab's only storage: Ceph replicates between the
+        # servers, so nothing is shared and nothing is carved up here. cephadm
+        # picks up whole, unused devices by itself.
+        if node[:role] == "ceph"
+          OSD_DISKS.times do
+            lv.storage :file, size: OSD_DISK_SIZE, type: "qcow2", bus: "virtio"
+          end
+        end
+      end
+
+      machine.vm.provision "lab-scripts", type: "file",
+        source: "scripts", destination: "#{STAGING}/scripts"
+      machine.vm.provision "lab-manifests", type: "file",
+        source: "manifests", destination: "#{STAGING}/manifests"
+      machine.vm.provision "lab-key", type: "file",
+        source: LAB_ROOT_KEY, destination: "#{STAGING}/lab_root_key"
+
+      env = lab_env(node)
+
+      machine.vm.provision "base", type: "shell",
+        inline: "bash #{STAGING}/scripts/01-base.sh", env: env
+
+      if node[:role] == "ceph"
+        machine.vm.provision "ceph", type: "shell",
+          inline: "bash #{STAGING}/scripts/02-ceph-node.sh", env: env
+      else
+        machine.vm.provision "k8s", type: "shell",
+          inline: "bash #{STAGING}/scripts/02-k8s-node.sh", env: env
+      end
+
+      # The clusters and the workload need every node (and each other), so the
+      # remaining steps are applied by ./lab in order.
+      if node[:name] == CEPH_BOOTSTRAP[:name]
+        machine.vm.provision "ceph-cluster", type: "shell",
+          inline: "bash #{STAGING}/scripts/03-ceph-cluster.sh", env: env, run: "never"
+      end
+
+      if node[:name] == CONTROL_PLANE[:name]
+        machine.vm.provision "k8s-cluster", type: "shell",
+          inline: "bash #{STAGING}/scripts/04-k8s-cluster.sh", env: env, run: "never"
+        machine.vm.provision "csi", type: "shell",
+          inline: "bash #{STAGING}/scripts/05-csi.sh", env: env, run: "never"
+        machine.vm.provision "storage", type: "shell",
+          inline: "bash #{STAGING}/scripts/06-storage.sh", env: env, run: "never"
+      end
+
+      machine.vm.provision "status", type: "shell",
+        inline: "bash #{STAGING}/scripts/07-status.sh", env: env, run: "never"
+    end
+  end
+end

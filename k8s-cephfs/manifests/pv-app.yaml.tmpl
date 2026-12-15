@@ -1,0 +1,32 @@
+# A static PersistentVolume for the cephfs-app namespace that points at the
+# same CephFS subvolume the dynamically provisioned cephfs-demo claim created.
+# The rootPath, clusterID and fsName are filled in by ./lab storage from the
+# live Ceph cluster; mounter: fuse and the node-stage secret are the same CSI
+# attributes the StorageClass uses. staticVolume: true tells ceph-csi to mount
+# and unmount the existing subvolume instead of provisioning a new one.
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: cephfs-app-shared
+  labels:
+    app.kubernetes.io/part-of: cephfs-app
+spec:
+  capacity:
+    storage: 2Gi
+  accessModes:
+    - ReadWriteMany
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ""
+  volumeMode: Filesystem
+  csi:
+    driver: cephfs.csi.ceph.com
+    nodeStageSecretRef:
+      name: csi-cephfs-secret
+      namespace: ceph-csi
+    volumeHandle: cephfs-app-shared
+    volumeAttributes:
+      clusterID: "__CLUSTER_ID__"
+      fsName: "__FS_NAME__"
+      rootPath: "__ROOT_PATH__"
+      staticVolume: "true"
+      mounter: "fuse"

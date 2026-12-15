@@ -1,0 +1,19 @@
+# Static claim in the cephfs-app namespace. It binds to the PersistentVolume
+# created from pv-app.yaml.tmpl, which points at the same CephFS subvolume as
+# cephfs-demo/cephfs-data. storageClassName "" means static binding: no
+# dynamic provisioner will create another subvolume for this claim.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: cephfs-app-data
+  namespace: cephfs-app
+  labels:
+    app.kubernetes.io/part-of: cephfs-app
+spec:
+  accessModes:
+    - ReadWriteMany
+  storageClassName: ""
+  volumeName: cephfs-app-shared
+  resources:
+    requests:
+      storage: 2Gi
