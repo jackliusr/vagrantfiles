@@ -9,8 +9,11 @@ metadata:
   namespace: rook-ceph
 spec:
   cephVersion:
-    # Ceph Tentacle; the tag matches Rook v1.21's supported releases.
-    image: quay.io/ceph/ceph:v20.2.4
+    # Ceph Tentacle. Rook v1.21.4 force-disables its mgr module on Ceph
+    # v20.2.2 through v20.2.4 (v20.2.2 leaks memory; v20.2.3 and v20.2.4
+    # crash the mgr), so the image is v20.2.5 where the orchestrator module
+    # can run.
+    image: quay.io/ceph/ceph:v20.2.5
     allowUnsupported: false
   security:
     cephx:
@@ -26,8 +29,11 @@ spec:
     count: 2
     allowMultiplePerNode: false
     modules:
+      # The rook mgr module is the Ceph orchestrator backend; Rook enables it
+      # and runs `ceph orch set backend rook`. The dashboard reports
+      # "Orchestrator is unavailable" without it.
       - name: rook
-        enabled: false
+        enabled: true
   dashboard:
     enabled: true
     ssl: true

@@ -47,14 +47,14 @@ need the cluster (or several nodes) to exist.
 | Kubernetes nodes | `k8s1` (control plane, 6 GB, 2 vCPU), `k8s2` and `k8s3` (workers, 6 GB, 2 vCPU), one lab interface plus the libvirt management interface, two 8 GB OSD disks each |
 | Kubernetes | `kubeadm` from `pkgs.k8s.io` (`v1.37` by default), `containerd.io` 2.4 with the systemd cgroup driver, `kubelet`/`kubectl`, Flannel CNI (pod CIDR `10.244.0.0/16`), control-plane taint removed so every node is schedulable |
 | Rook | Rook `v1.21.4` operator and CRDs from the upstream `deploy/examples` manifests, plus the ceph-csi-operator v1.1.0 that v1.21 uses to deploy the CSI drivers |
-| Ceph cluster | `CephCluster` `rook-ceph`: Ceph Tentacle `v20.2.4` image, 3 mons (one per node), 2 mgrs (active/standby), 6 OSDs (2 devices per node, BlueStore on raw `/dev/vdb` and `/dev/vdc`), dashboard enabled, monitoring disabled |
+| Ceph cluster | `CephCluster` `rook-ceph`: Ceph Tentacle `v20.2.5` image, 3 mons (one per node), 2 mgrs (active/standby), 6 OSDs (2 devices per node, BlueStore on raw `/dev/vdb` and `/dev/vdc`), dashboard enabled, Rook mgr module / orchestrator enabled, monitoring disabled |
 | Kernel prerequisites | `kernel-uek-modules` (provides `rbd.ko`, `ceph.ko`, `nbd.ko`) and `kernel-uek-modules-extra-netfilter` (provides `xt_nfacct.ko` for kube-proxy iptables), then one reboot per node |
 | Block storage | `CephBlockPool` `replicapool` (size 3, failure domain `host`) and StorageClass `rook-ceph-block` (`rook-ceph.rbd.csi.ceph.com`, ext4, features `layering,fast-diff,object-map,deep-flatten,exclusive-lock`, expansion enabled) |
 | Shared filesystem | `CephFilesystem` `myfs` (`myfs-metadata` + `myfs-replicated`, size 3, host failure domain, active/standby MDS pair), `CephFilesystemSubVolumeGroup` `myfs-csi` with the `csi` group, StorageClass `rook-cephfs` (`rook-ceph.cephfs.csi.ceph.com`, `fsName: myfs`, `mounter: kernel`) |
 | CSI drivers | ceph-csi-operator-managed `Driver` CRs `rook-ceph.rbd.csi.ceph.com` and `rook-ceph.cephfs.csi.ceph.com`: controller Deployments (2 replicas each, with provisioner/attacher/resizer/snapshotter sidecars) and node-plugin DaemonSets on all three nodes (hostNetwork, privileged; the container maps RBD devices and mounts CephFS with the host kernel) |
 | Toolbox | Deployment `rook-ceph-tools` running the Ceph image with the inline Rook toolbox entrypoint; it is the lab's `ceph` and `rbd` CLI |
 | Claims and workloads | `rook-demo/rbd-data` (1 Gi, `ReadWriteOnce`, StorageClass `rook-ceph-block`) + `Deployment` `rbd-web` (one nginx replica); `rook-demo/cephfs-data` (2 Gi, `ReadWriteMany`, StorageClass `rook-cephfs`) + `Deployment` `web` (three nginx replicas, required anti-affinity, one per node) |
-| Dashboard | Ceph manager dashboard enabled with a self-signed certificate, published by an extra NodePort Service on `https://10.100.1.11:30443` (user `admin`, generated password in Secret `rook-ceph-dashboard-password`) |
+| Dashboard | Ceph manager dashboard enabled with a self-signed certificate, published by an extra NodePort Service on `https://10.100.1.11:30443` (user `admin`, generated password in Secret `rook-ceph-dashboard-password`); the Rook orchestrator backend is enabled so its orchestrator views work |
 | Time sync | `chronyd` on every node; the VMs share the host clock, so no external NTP is needed for a lab |
 
 Capacity is 6 × 8 GB raw, about 16 GB usable at size 3 — small on purpose so
@@ -79,7 +79,7 @@ that PG recovery and rebalancing finish while you watch.
     `raw.githubusercontent.com` into `/opt/rook/v1.21.4` on `k8s1`,
   * the Kubernetes control-plane images from `registry.k8s.io`,
   * `docker.io/rook/ceph:v1.21.4` (operator and toolbox) from Docker Hub,
-  * `quay.io/ceph/ceph:v20.2.4`, the ceph-csi image and sidecars
+  * `quay.io/ceph/ceph:v20.2.5`, the ceph-csi image and sidecars
     (`quay.io/cephcsi/...`, `registry.k8s.io/sig-storage/...`) on all nodes,
   * `nginx:alpine` from Docker Hub.
 
@@ -156,10 +156,10 @@ opens a shell in that pod, and `./lab ssh [node]` opens a shell on a node.
 | `scripts/02-k8s-node.sh` | every node | swap off; installs `kernel-uek-modules` and `kernel-uek-modules-extra-netfilter`; writes `/etc/modules-load.d/k8s.conf` (`overlay`, `br_netfilter`, `nf_conntrack`, `xt_nfacct`, `fuse`, `rbd`, `ceph`); containerd with the systemd cgroup driver; `kubeadm`/`kubelet`/`kubectl`/`cri-tools` from `pkgs.k8s.io`; `--node-ip` on the lab interface |
 | `reboot` provisioner | every node (once) | reboots onto the kernel with `rbd.ko`, `ceph.ko` and `xt_nfacct.ko` (see above) |
 | `scripts/03-cluster.sh` | `k8s1` | `kubeadm init` on `10.100.1.11`, remove the control-plane taint, Flannel, `kubeadm join` on `k8s2` and `k8s3` over the lab SSH key, wait for all nodes Ready |
-| `scripts/04-rook.sh` | `k8s1` | checks `rbd`/`ceph` on every node; downloads the Rook v1.21.4 manifests to `/opt/rook/v1.21.4`; applies `crds.yaml`, `common.yaml`, `csi-operator.yaml`, `operator.yaml`; applies the `CephCluster`; renders the toolbox manifest with the pinned Ceph image; applies the dashboard NodePort Service; waits for `HEALTH_OK`, 3 mons in quorum, 6 OSDs up and in, and the RBD/CephFS CSI controllers and node plugins |
+| `scripts/04-rook.sh` | `k8s1` | checks `rbd`/`ceph` on every node; downloads the Rook v1.21.4 manifests to `/opt/rook/v1.21.4`; applies `crds.yaml`, `common.yaml`, `csi-operator.yaml`, `operator.yaml`; applies the `CephCluster` and toolbox with the Ceph image from `ROOK_LAB_CEPH_IMAGE`; applies the dashboard NodePort Service; waits for `HEALTH_OK`, 3 mons in quorum, 6 OSDs up and in, the Rook orchestrator backend and the RBD/CephFS CSI controllers and node plugins |
 | `scripts/05-storage.sh` | `k8s1` | applies `CephBlockPool` `replicapool` + StorageClass `rook-ceph-block`; applies `CephFilesystem` `myfs`, `CephFilesystemSubVolumeGroup` `myfs-csi` + StorageClass `rook-cephfs`; works around Ceph 20's `fs new` needing `--force` (see below); waits for the filesystem, `csi` subvolume group and active MDS |
 | `scripts/06-workloads.sh` | `k8s1` | creates namespace `rook-demo`; applies the RBD claim and `rbd-web`; applies the CephFS claim and three-replica `web`; waits for both claims Bound and both rollouts complete |
-| `scripts/07-status.sh` | every node (`k8s1` adds cluster-wide) | kernel modules, disks, RBD/CephFS mounts, kubelet/containerd, cluster nodes/pods, Rook CephCluster + ceph status + OSD tree + df, CSI drivers, StorageClasses, PV/PVCs, Deployments |
+| `scripts/07-status.sh` | every node (`k8s1` adds cluster-wide) | kernel modules, disks, RBD/CephFS mounts, kubelet/containerd, cluster nodes/pods, Rook CephCluster + ceph status + OSD tree + df + orchestrator status, CSI drivers, StorageClasses, PV/PVCs, Deployments |
 
 `./lab provision NODE STEP` re-runs a single provisioner (`base`, `k8s`,
 `reboot`, `cluster`, `rook`, `storage`, `workloads`, `status`), for example
@@ -194,6 +194,12 @@ the pods and configuration of a Ceph cluster:
 * `mon.count: 3`, one per node (`allowMultiplePerNode: false`); mon `a` on
   `k8s1`, `b` on `k8s2`, `c` on `k8s3` as the scheduler places them.
 * `mgr.count: 2`, one active and one standby (`mgr a(active), standbys: b`).
+* `mgr.modules: rook true`: the Rook mgr module is the Ceph orchestrator
+  backend. Rook enables the module and runs `ceph orch set backend rook`, so
+  `ceph orch status` reports `Backend: rook` / `Available: Yes` and the
+  dashboard does not show `Orchestrator is unavailable`. Rook's own example
+  manifest leaves this module off by default; this lab enables it because the
+  dashboard relies on it.
 * `storage.nodes` lists `k8s1`, `k8s2` and `k8s3`, each with devices `vdb`
   and `vdc`. Rook requires the node `name` to match the node's
   `kubernetes.io/hostname` label, which kubeadm sets to the node name.
@@ -207,6 +213,18 @@ the pods and configuration of a Ceph cluster:
   Prometheus in the lab, so the exporter pods are skipped. The dashboard is
   enabled.
 * `security.cephx.csi.keyType: aes`: see below.
+
+### Why the Ceph image is `v20.2.5`, not `v20.2.4`
+
+Rook v1.21.4 force-disables the `rook` mgr module on Ceph `v20.2.2` through
+`v20.2.4` (v20.2.2 leaks mgr memory; v20.2.3 and v20.2.4 crash the mgr).
+That module registers the Rook orchestrator, so on `v20.2.4` `ceph orch status`
+fails with `No orchestrator configured (try 'ceph orch set backend')` and the
+dashboard banner says `Orchestrator is unavailable`. The `CephCluster` therefore
+pins `quay.io/ceph/ceph:v20.2.5` and enables `mgr.modules: rook true`; keep both
+when changing the Ceph image. `04-rook.sh` substitutes `ROOK_LAB_CEPH_IMAGE`
+into both the `CephCluster` and the toolbox so the daemons and the CLI stay on
+the same tag.
 
 ### Why the CSI key type is `aes`, and why health is still `HEALTH_OK`
 
@@ -292,6 +310,7 @@ this lab reference those secret names exactly as the Rook examples do.
 ./lab status
 ./lab kubectl -n rook-ceph get cephcluster rook-ceph
 ./lab ceph-cli -s                     # HEALTH_OK, 3 mons, 2 mgrs, 6 osds up/in
+./lab ceph-cli orch status           # Backend: rook, Available: Yes
 ./lab ceph-cli osd tree               # two OSDs under each of k8s1, k8s2, k8s3
 ./lab ceph-cli df                     # 4 pools, all PGs active+clean, ~16 GB usable
 ./lab kubectl -n rook-demo get pvc,pods -o wide
@@ -352,9 +371,9 @@ this lab reference those secret names exactly as the Rook examples do.
   memory target is reduced to 1 GiB and the containers have modest limits,
   which is appropriate for a teaching cluster only.
 * Monitoring/Prometheus is disabled (`monitoring.enabled: false`,
-  `metricsDisabled: true`), and the Rook mgr module is disabled
-  (`mgr.modules: rook false`), so the dashboard's "Physical Disks" section is
-  not available.
+  `metricsDisabled: true`), so the exporter pods and Prometheus metrics are
+  absent from the dashboard; the orchestrator (including "Physical Disks") is
+  available through the Rook mgr module.
 * The lab uses the kernel RBD/CephFS clients. A kernel without `rbd`/`ceph`
   modules would need `mounter: rbd-nbd` or `cephFsClientType: fuse` and the
   `nbd` module instead.
@@ -379,7 +398,8 @@ this lab reference those secret names exactly as the Rook examples do.
 | `rook-ceph-crashcollector-k8s1-*` stays `Pending` with `Insufficient cpu` | The node has 2 vCPU; check `kubectl describe node k8s1`. The lab's resource requests in `manifests/cluster.yaml` are sized for 2 vCPU; if you raised the CSI or other requests, increase `ROOK_LAB_CPUS` or lower them. |
 | A PVC stays `Pending` | `kubectl -n rook-demo describe pvc <name>`, `kubectl -n rook-ceph get pods`, and the ceph-csi controller logs in namespace `rook-ceph` show the reason. Common ones: CSI node plugins not Ready, the `CephFilesystem` not Ready, or the RBD pool not Ready. |
 | `rbd: error opening image` or `ceph rbd ...` returns EINVAL | `rbd` is a separate binary in the toolbox, not a `ceph` subcommand. Use `./lab toolbox rbd ls replicapool` or `./lab ceph-cli` only for `ceph` commands. |
-| `./lab rook` fails at `wait_until ... Ceph to report HEALTH_OK` | Inspect `./lab kubectl -n rook-ceph get pods`, `./lab ceph-cli -s`, and `./lab kubectl -n rook-ceph logs deployment/rook-ceph-operator`. Most often an image pull is still running (the first pull of `quay.io/ceph/ceph:v20.2.4` is about 1.5 GB per node) or an OSD disk was not blank. |
+| `./lab rook` fails at `wait_until ... Ceph to report HEALTH_OK` | Inspect `./lab kubectl -n rook-ceph get pods`, `./lab ceph-cli -s`, and `./lab kubectl -n rook-ceph logs deployment/rook-ceph-operator`. Most often an image pull is still running (the first pull of `quay.io/ceph/ceph:v20.2.5` is about 1.5 GB per node) or an OSD disk was not blank. |
+| Dashboard says `Orchestrator is unavailable: No orchestrator configured (try 'ceph orch set backend')`, or `./lab ceph-cli orch status` fails with `Error ENOENT: No orchestrator configured` | The `rook` mgr module, which is the orchestrator backend, is disabled or force-disabled. Rook v1.21.4 force-disables it on Ceph `v20.2.2`–`v20.2.4`; use the `v20.2.5` image and `mgr.modules: rook true` from `manifests/cluster.yaml`. On an existing lab, upload the manifests (`vagrant upload manifests /home/vagrant/k8s-rook-lab/manifests k8s1`), apply the cluster (`./lab kubectl apply -f /home/vagrant/k8s-rook-lab/manifests/cluster.yaml`) and wait for the rolling Ceph upgrade; `./lab ceph-cli mgr module ls` should then list `rook` as enabled. |
 | `./lab storage` prints a CSIDriver warning | Harmless if it is transient; the ceph-csi-operator registers `rook-ceph.rbd.csi.ceph.com` and `rook-ceph.cephfs.csi.ceph.com` shortly after the Driver CRs settle. `./lab status` shows the final state. |
 | Dashboard shows a certificate warning / 404 | Self-signed certificate (expected); use `https://10.100.1.11:30443`. The NodePort service targets the active mgr; if the password changed or was regenerated, read it again with `./lab dashboard`. |
 | Editing a manifest does not change what `./lab` applies | The manifests are uploaded into the VM at `/home/vagrant/k8s-rook-lab/manifests` during `vagrant up`. Re-upload with `vagrant upload manifests /home/vagrant/k8s-rook-lab/manifests k8s1` (or run `vagrant provision k8s1 --provision-with lab-manifests`) before re-running the step. |

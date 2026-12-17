@@ -80,10 +80,14 @@ kubectl -n "$ROOK_NAMESPACE" rollout status deployment/rook-ceph-operator --time
 info "rook-ceph-operator is running"
 
 log "Creating the Ceph cluster (3 mons, 2 mgrs, 6 OSDs)"
-# The first run pulls quay.io/ceph/ceph:v20.2.4 (about 1.5 GB) on every node
-# and prepares six OSDs, so this step takes several minutes.
-kubectl apply -f "$LAB_STAGING/manifests/cluster.yaml" >/dev/null \
-  || die "could not apply the CephCluster manifest"
+# The first run pulls the Ceph image (about 1.5 GB) on every node and prepares
+# six OSDs, so this step takes several minutes. The image is substituted from
+# LAB_CEPH_IMAGE so the daemons and the toolbox stay on the same tag.
+awk -v image="$LAB_CEPH_IMAGE" '
+  /^[[:space:]]*image: quay\.io\/ceph\/ceph:/ { sub(/image:.*/, "image: " image) }
+  { print }
+' "$LAB_STAGING/manifests/cluster.yaml" |
+  kubectl apply -f - >/dev/null || die "could not apply the CephCluster manifest"
 
 log "Creating the toolbox pod and the dashboard service"
 # The toolbox runs the ceph CLI inside the cluster; it is the lab's ceph client.
@@ -122,6 +126,24 @@ info "pulling the Ceph image and preparing six OSDs; this takes several minutes 
 wait_until 1800 "Ceph to report HEALTH_OK with 3 mons and 6 OSDs up and in" ceph_healthy \
   || die "Ceph did not become healthy; kubectl -n $ROOK_NAMESPACE get pods and ./lab status show where it stopped"
 
+# The rook mgr module provides the orchestrator backend. Rook enables the
+# module and sets the backend asynchronously once the mgr is up.
+orchestrator_ready() {
+  local json
+  json=$(kubectl -n "$ROOK_NAMESPACE" exec "deployment/$TOOLBOX_DEPLOYMENT" -- \
+    ceph orch status --format json 2>/dev/null) || return 1
+  python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+sys.exit(0 if d.get("available") is True and d.get("backend") == "rook" else 1)
+' <<<"$json"
+}
+
+log "Waiting for the Rook orchestrator backend"
+wait_until 300 "the Rook orchestrator backend to be available" orchestrator_ready \
+  || die "the orchestrator is not available; check ./lab ceph-cli mgr module ls and kubectl -n $ROOK_NAMESPACE logs deployment/rook-ceph-operator"
+info "ceph orch status: backend rook"
+
 log "Waiting for the ceph-csi drivers"
 for component in deployment/ceph-csi-controller-manager \
                  deployment/rook-ceph.rbd.csi.ceph.com-ctrlplugin \
@@ -140,6 +162,7 @@ log "Rook cluster state"
 kubectl -n "$ROOK_NAMESPACE" get cephcluster rook-ceph | sed 's/^/    /'
 kubectl -n "$ROOK_NAMESPACE" get pods -o wide | sed 's/^/    /'
 ceph_toolbox status 2>/dev/null | sed 's/^/    /' || true
+ceph_toolbox orch status 2>/dev/null | sed 's/^/    /' || true
 info "dashboard: https://$LAB_CONTROL_PLANE_IP:$LAB_DASHBOARD_PORT (user admin, password: ./lab dashboard)"
 
 save_lab_env

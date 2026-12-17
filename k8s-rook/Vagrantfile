@@ -24,7 +24,7 @@ FLANNEL   = ENV.fetch("ROOK_LAB_FLANNEL",
                       "https://github.com/flannel-io/flannel/releases/latest/download/kube-flannel.yml")
 
 ROOK_VERSION = ENV.fetch("ROOK_LAB_ROOK_VERSION", "v1.21.4")
-CEPH_IMAGE   = ENV.fetch("ROOK_LAB_CEPH_IMAGE", "quay.io/ceph/ceph:v20.2.4")
+CEPH_IMAGE   = ENV.fetch("ROOK_LAB_CEPH_IMAGE", "quay.io/ceph/ceph:v20.2.5")
 
 ROOT_DISK_GB   = Integer(ENV.fetch("ROOK_LAB_ROOT_DISK_GB", "40"))
 CONTROL_MEMORY = Integer(ENV.fetch("ROOK_LAB_CONTROL_MEMORY", "6144"))

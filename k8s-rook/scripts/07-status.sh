@@ -106,6 +106,8 @@ if toolbox_ready; then
   ceph_toolbox osd tree 2>/dev/null | sed 's/^/      /'
   printf '\n    ceph df:\n'
   ceph_toolbox df 2>/dev/null | sed 's/^/      /'
+  printf '\n    ceph orch status:\n'
+  ceph_toolbox orch status 2>/dev/null | sed 's/^/      /'
 else
   printf '    toolbox pod is not available; ceph CLI reports are skipped\n'
 fi
