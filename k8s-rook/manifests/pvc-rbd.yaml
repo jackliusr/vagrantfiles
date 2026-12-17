@@ -1,0 +1,16 @@
+# Block volume: the ceph-csi RBD driver creates one RBD image in replicapool
+# and formats it ext4. ReadWriteOnce is the access mode of a block device.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: rbd-data
+  namespace: rook-demo
+  labels:
+    app.kubernetes.io/part-of: rook-demo
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: rook-ceph-block
+  resources:
+    requests:
+      storage: 1Gi

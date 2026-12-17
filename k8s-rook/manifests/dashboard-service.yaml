@@ -1,0 +1,24 @@
+# Exposes the active Ceph manager's HTTPS dashboard on the lab network. The
+# operator creates rook-ceph-mgr-dashboard as a ClusterIP service only; this
+# second service publishes it on a fixed NodePort on every node.
+apiVersion: v1
+kind: Service
+metadata:
+  name: rook-ceph-mgr-dashboard-external
+  namespace: rook-ceph
+  labels:
+    app: rook-ceph-mgr
+    rook_cluster: rook-ceph
+spec:
+  ports:
+    - name: dashboard
+      port: 8443
+      protocol: TCP
+      targetPort: 8443
+      nodePort: 30443
+  selector:
+    app: rook-ceph-mgr
+    mgr_role: active
+    rook_cluster: rook-ceph
+  sessionAffinity: None
+  type: NodePort

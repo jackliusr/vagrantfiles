@@ -1,0 +1,17 @@
+# Shared filesystem volume: the ceph-csi CephFS driver creates a subvolume in
+# myfs (group csi) with a 2 GiB quota. ReadWriteMany lets every replica mount
+# the same directory at once.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: cephfs-data
+  namespace: rook-demo
+  labels:
+    app.kubernetes.io/part-of: rook-demo
+spec:
+  accessModes:
+    - ReadWriteMany
+  storageClassName: rook-cephfs
+  resources:
+    requests:
+      storage: 2Gi

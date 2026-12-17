@@ -16,6 +16,7 @@ common commands in a `./lab` helper.
 | [vcs-oracle](vcs-oracle/) | Two-node Veritas InfoScale (VCS) cluster with VXFEN I/O fencing and an Oracle 19c single instance on PR-capable iSCSI LUNs | libvirt/QEMU, `generic/oracle8` | Bundled shell steps `01`–`08` via `./lab` |
 | [cephfs](cephfs/) | Ceph File System cluster lab: three nodes with three monitors, two managers, six OSDs and an active/standby MDS pair serving one CephFS volume to two client VMs | libvirt/QEMU, `generic/oracle9` | Bundled shell steps `01`–`04` via `./lab` |
 | [k8s-cephfs](k8s-cephfs/) | CephFS + Kubernetes lab: a three-node Ceph cluster (three mons, two mgrs, six OSDs, active/standby MDS) and a three-node `kubeadm` cluster consuming CephFS through the ceph-csi driver, dynamic StorageClass provisioning and a three-replica ReadWriteMany Deployment | libvirt/QEMU, `generic/oracle9` | Bundled shell steps via `./lab` |
+| [k8s-rook](k8s-rook/) | Kubernetes + Rook lab: three Oracle Linux 10 nodes run `kubeadm`, and Rook puts Ceph inside the cluster (3 mons, 2 mgrs, 6 OSDs from two raw disks per node, MDS pair) with RBD and CephFS StorageClasses consumed by a block pod and a three-replica shared-filesystem Deployment | libvirt/QEMU, `cloud-image/oracle-linux-10` | Bundled shell steps via `./lab` |
 | [k8s-nfs](k8s-nfs/) | Three-node `kubeadm` cluster (one control plane, two workers, Flannel) plus an NFS server that exports one directory to those nodes only, consumed through a static PV/PVC by a three-replica Deployment | libvirt/QEMU, `generic/oracle9` | Bundled shell steps via `./lab` |
 | [kubevirt-bmc](kubevirt-bmc/) | KubeVirt lab: a `kubeadm` cluster with KubeVirt, CDI and two virtual machines that each have their own KubeVirtBMC, driven over IPMI and Redfish from outside the cluster | libvirt/QEMU, `generic/oracle9` | Bundled shell steps via `./lab` |
 | [multikernel](multikernel/) | Multikernel lab: one VM boots a multikernel host, sets aside a pool of CPUs and memory, and runs three more Linux kernels side by side, each with a container image as its root filesystem | libvirt/QEMU, `cloud-image/ubuntu-24.04` | Bundled shell steps via `./lab` |
@@ -49,15 +50,19 @@ separate step.
   so they are **not** in this repository. Missing media only skips the matching
   provisioning step, so `vagrant up` still produces working nodes.
 
-`cephfs`, `k8s-cephfs`, `k8s-nfs` and `kubevirt-bmc` have no host-side storage
-to set up and need no sudo on the host, but their guests do need internet
-access: the Ceph RPMs come from `download.ceph.com` and cephadm pulls the Ceph
-container image from `quay.io`, while the Kubernetes labs install
+`cephfs`, `k8s-cephfs`, `k8s-rook`, `k8s-nfs` and `kubevirt-bmc` have no
+host-side storage to set up and need no sudo on the host, but their guests do
+need internet access: the Ceph RPMs come from `download.ceph.com` and cephadm
+pulls the Ceph container image from `quay.io`, while the Kubernetes labs install
 `containerd.io` and kubeadm from `download.docker.com` and `pkgs.k8s.io` and
-pull images from `registry.k8s.io`, `quay.io`, `gcr.io` and Docker Hub, and the
-CephFS CSI lab pulls the ceph-csi images from `quay.io`.
+pull images from `registry.k8s.io`, `quay.io`, `ghcr.io`, `gcr.io` and Docker
+Hub, and the CephFS CSI lab pulls the ceph-csi images from `quay.io`. The
+`k8s-rook` lab also downloads the Rook manifests from `raw.githubusercontent.com`
+and installs Oracle Linux 10's `kernel-uek-modules` and
+`kernel-uek-modules-extra-netfilter` packages.
 See [cephfs/README.md](cephfs/README.md) for the 16 GB / 40 GB sizing,
 [k8s-cephfs/README.md](k8s-cephfs/README.md) for the 19 GB / 60 GB one,
+[k8s-rook/README.md](k8s-rook/README.md) for the 18 GB / 70 GB one,
 [k8s-nfs/README.md](k8s-nfs/README.md) for the 9 GB / 40 GB one and
 [kubevirt-bmc/README.md](kubevirt-bmc/README.md) for the 11 GB one and its
 nested-virtualisation requirement.
@@ -186,6 +191,38 @@ cd k8s-cephfs
 `./lab ceph-cli -s` runs a ceph command on `ceph1`. The dashboard is at
 `https://10.90.1.11:8443`; see [k8s-cephfs/README.md](k8s-cephfs/README.md)
 for the storage chain, the CSI configuration and the troubleshooting.
+
+### k8s-rook
+
+Ceph run by Kubernetes instead of beside it, on Oracle Linux 10. Three
+Oracle Linux 10 VMs form a `kubeadm` cluster and Rook v1.21.4 runs a Ceph
+Tentacle cluster in namespace `rook-ceph`: three monitors (one per node), two
+managers, six OSDs from two raw 8 GB disks per node, and an active/standby MDS
+pair. Rook's ceph-csi-operator deploys the RBD and CephFS CSI drivers; the
+StorageClasses `rook-ceph-block` and `rook-cephfs` provision a
+`ReadWriteOnce` 1 GiB block volume for one pod and a `ReadWriteMany` 2 GiB
+CephFS subvolume shared by three replicas (one per node). The lab's scripts
+handle the Oracle Linux 10 cloud image details (40 GB disk metadata, missing
+`rbd`/`ceph`/`xt_nfacct` kernel modules and the reboot they need), use `aes`
+CSI keys with muted Ceph health warnings for the 6.12 kernel client, and
+work around Ceph 20's `fs new` needing `--force` on Rook's pre-tagged pools.
+
+```bash
+cd k8s-rook
+./lab up         # three OL10 nodes, kubeadm packages, kernel-module reboot
+./lab cluster    # kubeadm init, Flannel, join k8s2 and k8s3
+./lab rook       # Rook operator, ceph-csi-operator, 3 mons, 2 mgrs, 6 OSDs
+./lab storage    # RBD pool/StorageClass and CephFS/subvolume group/StorageClass
+./lab workloads  # RBD claim+pod and CephFS claim+three-replica Deployment
+./lab status     # modules, disks, mounts, cluster, Rook, StorageClasses, PVCs
+./lab demo       # block volume, shared CephFS inode and Ceph-side view
+```
+
+`./lab install` runs `cluster`, `rook`, `storage` and `workloads` in order;
+`./lab ceph-cli -s` runs `ceph` in the toolbox pod and `./lab dashboard` prints
+the dashboard URL (`https://10.100.1.11:30443`) and generated admin password.
+See [k8s-rook/README.md](k8s-rook/README.md) for the Rook architecture, the
+Oracle Linux 10 workarounds and the troubleshooting.
 
 ## Virtualisation lab (libvirt)
 
@@ -347,6 +384,10 @@ Additions are updated only when the host is Windows.
   The `cephfs` lab uses `generic/oracle9` because the current Ceph packages
   (`cephadm`, `ceph-common`) are only built for EL9, and `k8s-cephfs`,
   `k8s-nfs` and `kubevirt-bmc` use the same box so the EL9 labs share one image.
+  `k8s-rook` uses `cloud-image/oracle-linux-10` (Oracle Linux 10.1, UEK kernel
+  6.12) and grows the box's 40 GB disk back in the Vagrantfile; its
+  `kernel-uek-modules` and `kernel-uek-modules-extra-netfilter` packages are
+  installed by the provisioning and need one reboot per node.
 * `multikernel` is the only lab that runs on Ubuntu: the multikernel packages
   are built against glibc 2.38, which the Oracle Linux 8/9 boxes do not have.
   It asks libvirt for a 12 GB VM with a 40 GB disk, and its pool and kernels

@@ -1,0 +1,262 @@
+#!/usr/bin/env bash
+# Convenience wrapper around the vagrant/kubectl/ceph commands of the
+# Kubernetes + Rook lab.
+set -Eeuo pipefail
+
+cd "$(dirname "$(readlink -f "$0")")"
+
+SCRIPTS=/home/vagrant/k8s-rook-lab/scripts
+SERVERS="k8s1 k8s2 k8s3"
+NS=${ROOK_LAB_NAMESPACE:-rook-demo}
+RBD_DEPLOY=rbd-web
+RBD_PVC=rbd-data
+CEPHFS_DEPLOY=web
+CEPHFS_PVC=cephfs-data
+RBD_SC=rook-ceph-block
+CEPHFS_SC=rook-cephfs
+FS=${ROOK_LAB_FS:-myfs}
+SUBVOL=${ROOK_LAB_SUBVOLUME_GROUP:-csi}
+ROOK_NS=rook-ceph
+DASHBOARD_PORT=${ROOK_LAB_DASHBOARD_PORT:-30443}
+
+usage() {
+  cat <<'EOF'
+Usage: ./lab <command> [args]
+
+  up                   create and provision the VMs (k8s1-3)
+  cluster              kubeadm control plane, Flannel and the two workers
+  rook                 Rook operator, Ceph cluster (3 mons, 2 mgrs, 6 OSDs), toolbox
+  storage              RBD pool + StorageClass and CephFS + StorageClass
+  workloads            RBD claim/Deployment and CephFS claim/three-replica Deployment
+  install              cluster + rook + storage + workloads in one go
+  status               node, kernel module, cluster, Rook and storage state
+  demo                 prove both StorageClasses work from inside the pods
+  dashboard            print the Ceph dashboard URL and password
+  kubectl [args]       kubectl on k8s1 (default: get nodes -o wide)
+  ceph-cli [args]      ceph command in the Rook toolbox (default: -s)
+  toolbox [cmd]        shell or command in the Rook toolbox pod
+  ssh [node]           open a shell on a node (default k8s1)
+  provision NODE STEP  re-run one provisioning step (base, k8s, reboot,
+                       cluster, rook, storage, workloads, status)
+  halt                 stop the VMs, keeping the cluster and its storage
+  destroy              destroy the VMs (cluster and storage go with them)
+  clean                destroy the VMs and remove .runtime/
+EOF
+}
+
+guest_sh() { vagrant ssh "$1" -c "sudo bash $SCRIPTS/$2" 2> >(grep -v libvirt_ip_command >&2); }
+
+k() { vagrant ssh k8s1 -c "sudo kubectl $(printf '%q ' "$@")" 2> >(grep -v libvirt_ip_command >&2) | tr -d '\r'; }
+
+ceph_cli() {
+  vagrant ssh k8s1 -c "sudo kubectl -n $ROOK_NS exec deployment/rook-ceph-tools -- ceph $(printf '%q ' "$@")" \
+    2> >(grep -v libvirt_ip_command >&2) | tr -d '\r'
+}
+
+# rbd is a separate binary in the toolbox image, not a ceph subcommand.
+toolbox_cmd() {
+  vagrant ssh k8s1 -c "sudo kubectl -n $ROOK_NS exec deployment/rook-ceph-tools -- $(printf '%q ' "$@")" \
+    2> >(grep -v libvirt_ip_command >&2) | tr -d '\r'
+}
+
+# Run a snippet as root on a node with the snippet on stdin.
+on() { vagrant ssh "$1" -c "sudo bash -s" 2>/dev/null; }
+
+dashboard() {
+  local pass
+  pass=$(k -n "$ROOK_NS" get secret rook-ceph-dashboard-password \
+    -o jsonpath='{.data.password}' 2>/dev/null | base64 -d || true)
+  if [ -z "$pass" ]; then
+    echo "ERROR: rook-ceph-dashboard-password is not available yet - run ./lab rook first" >&2
+    exit 1
+  fi
+  printf 'URL:      https://10.100.1.11:%s\n' "$DASHBOARD_PORT"
+  printf 'User:     admin\n'
+  printf 'Password: %s\n' "$pass"
+}
+
+demo() {
+  local pods pod first last file pv node rbd_pod rbd_pv handle img
+
+  echo "== Rook/Ceph cluster"
+  ceph_cli -s | sed 's/^/    /'
+  echo
+  echo "== the six OSDs and their hosts (two raw disks per node)"
+  ceph_cli osd tree | sed 's/^/    /'
+
+  echo
+  echo "== StorageClasses supplied by Rook"
+  k get storageclass "$RBD_SC" "$CEPHFS_SC" | sed 's/^/    /'
+
+  echo
+  echo "== RBD block volume (ReadWriteOnce, rook-ceph-block)"
+  k -n "$NS" get pvc "$RBD_PVC" -o wide | sed 's/^/    /'
+  rbd_pv=$(k -n "$NS" get pvc "$RBD_PVC" -o jsonpath='{.spec.volumeName}' 2>/dev/null)
+  [ -n "$rbd_pv" ] && k get pv "$rbd_pv" | sed 's/^/    /'
+  rbd_pod=$(k -n "$NS" get pods -l "app=$RBD_DEPLOY" --no-headers \
+    -o custom-columns=NAME:.metadata.name 2>/dev/null | awk 'NF { print $1; exit }')
+  if [ -z "$rbd_pod" ]; then
+    echo "    ERROR: no $RBD_DEPLOY pod - run ./lab workloads first" >&2
+    exit 1
+  fi
+  k -n "$NS" get pods -l "app=$RBD_DEPLOY" -o wide | sed 's/^/    /'
+  echo "    filesystem seen by the pod:"
+  k -n "$NS" exec "$rbd_pod" -c nginx -- df -Th /usr/share/nginx/html 2>/dev/null | sed 's/^/      /'
+  file="rbd-$(date +%s).txt"
+  k -n "$NS" exec "$rbd_pod" -c nginx -- sh -c "date -u +%FT%TZ > /usr/share/nginx/html/$file"
+  echo "    $rbd_pod wrote and reads $file: $(k -n "$NS" exec "$rbd_pod" -c nginx -- cat "/usr/share/nginx/html/$file" 2>/dev/null)"
+  echo "    RBD images in replicapool:"
+  toolbox_cmd rbd ls replicapool 2>/dev/null | sed 's/^/      /' || true
+  for img in $(toolbox_cmd rbd ls replicapool 2>/dev/null); do
+    toolbox_cmd rbd info "replicapool/$img" 2>/dev/null |
+      grep -E "^rbd image|^[[:space:]]+(size|features|block_name_prefix)" | sed 's/^/      /' || true
+  done
+  k -n "$NS" exec "$rbd_pod" -c nginx -- rm -f "/usr/share/nginx/html/$file" >/dev/null 2>&1 || true
+  echo "    ($file removed again)"
+
+  echo
+  echo "== CephFS shared volume (ReadWriteMany, rook-cephfs)"
+  k -n "$NS" get pvc "$CEPHFS_PVC" -o wide | sed 's/^/    /'
+  pv=$(k -n "$NS" get pvc "$CEPHFS_PVC" -o jsonpath='{.spec.volumeName}' 2>/dev/null)
+  [ -n "$pv" ] && k get pv "$pv" | sed 's/^/    /'
+  mapfile -t pods < <(k -n "$NS" get pods -l "app=$CEPHFS_DEPLOY" \
+    --no-headers -o custom-columns=NAME:.metadata.name 2>/dev/null | awk 'NF { print $1 }')
+  if [ "${#pods[@]}" -lt 3 ]; then
+    echo "    ERROR: expected 3 running CephFS pods, found ${#pods[@]} - run ./lab workloads first" >&2
+    exit 1
+  fi
+  k -n "$NS" get pods -l "app=$CEPHFS_DEPLOY" -o wide | sed 's/^/    /'
+  echo "    one pod on each node:"
+  for pod in "${pods[@]}"; do
+    node=$(k -n "$NS" get pod "$pod" -o jsonpath='{.spec.nodeName}' 2>/dev/null)
+    echo "      $pod -> $node"
+  done
+  echo "    the same directory as seen from every pod:"
+  for pod in "${pods[@]}"; do
+    echo "      $pod:"
+    k -n "$NS" exec "$pod" -c nginx -- ls -1 /usr/share/nginx/html 2>/dev/null | sed 's/^/        /'
+  done
+  echo "    filesystem seen by the pod:"
+  k -n "$NS" exec "${pods[0]}" -c nginx -- df -Th /usr/share/nginx/html 2>/dev/null | sed 's/^/      /'
+  first=${pods[0]}
+  last=${pods[${#pods[@]}-1]}
+  file="shared-$(date +%s).txt"
+  k -n "$NS" exec "$first" -c nginx -- sh -c "date -u +%FT%TZ > /usr/share/nginx/html/$file"
+  echo "    $first wrote $file"
+  echo "    $last reads it: $(k -n "$NS" exec "$last" -c nginx -- cat "/usr/share/nginx/html/$file" 2>/dev/null)"
+  echo "    $first inode: $(k -n "$NS" exec "$first" -c nginx -- stat -c %i "/usr/share/nginx/html/$file" 2>/dev/null)"
+  echo "    $last  inode: $(k -n "$NS" exec "$last" -c nginx -- stat -c %i "/usr/share/nginx/html/$file" 2>/dev/null)"
+  k -n "$NS" exec "$last" -c nginx -- rm -f "/usr/share/nginx/html/$file" >/dev/null 2>&1 || true
+  if k -n "$NS" exec "$first" -c nginx -- test -e "/usr/share/nginx/html/$file" 2>/dev/null; then
+    echo "    ERROR: $file is still visible in $first after removing it through $last"
+  else
+    echo "    $file removed through $last is gone from $first as well"
+  fi
+
+  echo
+  echo "== CephFS side: filesystem, MDS pair and the CSI subvolume"
+  ceph_cli fs status "$FS" 2>/dev/null | sed 's/^/    /'
+  echo "    subvolumes in group $SUBVOL:"
+  ceph_cli fs subvolume ls "$FS" --group_name "$SUBVOL" 2>/dev/null | sed 's/^/      /'
+
+  echo
+  echo "== kernel mounts on the Kubernetes nodes"
+  for node in $SERVERS; do
+    mounts=$(vagrant ssh "$node" -c "mount 2>/dev/null | grep -c ' type ceph ' || true" 2>/dev/null | tr -d '\r')
+    rbd=$(vagrant ssh "$node" -c "lsblk -o NAME 2>/dev/null | grep -c '^rbd' || true" 2>/dev/null | tr -d '\r')
+    echo "    $node: ${mounts:-0} kernel CephFS mount(s), ${rbd:-0} mapped RBD device(s)"
+  done
+
+  echo
+  echo "== Ceph dashboard"
+  echo "    https://10.100.1.11:$DASHBOARD_PORT (user admin; password: ./lab dashboard)"
+}
+
+case "${1:-help}" in
+  up)
+    vagrant up --parallel
+    echo
+    if vagrant ssh k8s1 -c "sudo test -f /etc/kubernetes/admin.conf" >/dev/null 2>&1; then
+      echo "The VMs are up and the Kubernetes cluster exists. ./lab status shows where it"
+      echo "stands; ./lab rook, ./lab storage and ./lab workloads recreate the Rook layers."
+    else
+      echo "The three VMs are prepared and rebooted onto the kernel with rbd/ceph modules."
+      echo "Next: ./lab cluster, ./lab rook, ./lab storage, ./lab workloads"
+      echo "(or ./lab install for all four)."
+    fi
+    ;;
+  cluster)
+    guest_sh k8s1 03-cluster.sh
+    ;;
+  rook)
+    guest_sh k8s1 04-rook.sh
+    ;;
+  storage)
+    guest_sh k8s1 05-storage.sh
+    ;;
+  workloads)
+    guest_sh k8s1 06-workloads.sh
+    ;;
+  install)
+    "${BASH_SOURCE[0]}" cluster
+    "${BASH_SOURCE[0]}" rook
+    "${BASH_SOURCE[0]}" storage
+    "${BASH_SOURCE[0]}" workloads
+    ;;
+  status)
+    for node in $SERVERS; do
+      guest_sh "$node" 07-status.sh
+      echo
+    done
+    ;;
+  demo)
+    demo
+    ;;
+  dashboard)
+    dashboard
+    ;;
+  kubectl)
+    shift
+    [ $# -gt 0 ] || set -- get nodes -o wide
+    k "$@"
+    ;;
+  ceph-cli)
+    shift
+    [ $# -gt 0 ] || set -- -s
+    ceph_cli "$@"
+    ;;
+  toolbox)
+    shift
+    if [ $# -gt 0 ]; then
+      vagrant ssh k8s1 -c "sudo kubectl -n $ROOK_NS exec deployment/rook-ceph-tools -- $(printf '%q ' "$@")" \
+        2> >(grep -v libvirt_ip_command >&2)
+    else
+      vagrant ssh k8s1 -c "sudo kubectl -n $ROOK_NS exec -it deployment/rook-ceph-tools -- bash"
+    fi
+    ;;
+  ssh)
+    vagrant ssh "${2:-k8s1}"
+    ;;
+  provision)
+    [ $# -ge 3 ] || { usage; exit 2; }
+    vagrant provision "$2" --provision-with "$3"
+    ;;
+  halt)
+    vagrant halt
+    ;;
+  destroy)
+    vagrant destroy -f
+    ;;
+  clean)
+    vagrant destroy -f
+    rm -rf .runtime
+    echo "cluster and lab key removed"
+    ;;
+  help | -h | --help)
+    usage
+    ;;
+  *)
+    usage
+    exit 2
+    ;;
+esac

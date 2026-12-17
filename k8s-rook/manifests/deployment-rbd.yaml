@@ -1,0 +1,62 @@
+# One replica consuming the RBD block claim. Recreate is deliberate: a
+# ReadWriteOnce RBD image can only be mapped on one node, so a rolling update
+# would leave the replacement pod waiting for the old volume attachment.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rbd-web
+  namespace: rook-demo
+  labels:
+    app: rbd-web
+    app.kubernetes.io/part-of: rook-demo
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: rbd-web
+  template:
+    metadata:
+      labels:
+        app: rbd-web
+    spec:
+      initContainers:
+        - name: seed
+          image: nginx:alpine
+          command:
+            - /bin/sh
+            - -c
+            - |
+              set -eu
+              dir=/usr/share/nginx/html
+              printf 'served from an RBD block volume by %s on %s at %s\n' \
+                "$(hostname)" "$NODE_NAME" "$(date -u +%FT%TZ)" > "$dir/index.html"
+              ls -l "$dir"
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+          volumeMounts:
+            - name: data
+              mountPath: /usr/share/nginx/html
+      containers:
+        - name: nginx
+          image: nginx:alpine
+          ports:
+            - name: http
+              containerPort: 80
+          readinessProbe:
+            httpGet:
+              path: /
+              port: http
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          volumeMounts:
+            - name: data
+              mountPath: /usr/share/nginx/html
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: rbd-data

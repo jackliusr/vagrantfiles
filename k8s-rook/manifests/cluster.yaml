@@ -1,0 +1,113 @@
+# The Rook Ceph cluster: three monitors (one per node), two managers
+# (active/standby) and six OSDs from the two raw disks attached to every node.
+# Pools use size 3 with the host as failure domain, so every object lives on
+# three different VMs.
+apiVersion: ceph.rook.io/v1
+kind: CephCluster
+metadata:
+  name: rook-ceph
+  namespace: rook-ceph
+spec:
+  cephVersion:
+    # Ceph Tentacle; the tag matches Rook v1.21's supported releases.
+    image: quay.io/ceph/ceph:v20.2.4
+    allowUnsupported: false
+  security:
+    cephx:
+      csi:
+        # The Oracle Linux 10 UEK kernel 6.12 client does not know Ceph's
+        # aes256k key type; the CSI users get ordinary aes keys instead.
+        keyType: aes
+  dataDirHostPath: /var/lib/rook
+  mon:
+    count: 3
+    allowMultiplePerNode: false
+  mgr:
+    count: 2
+    allowMultiplePerNode: false
+    modules:
+      - name: rook
+        enabled: false
+  dashboard:
+    enabled: true
+    ssl: true
+  monitoring:
+    enabled: false
+    # No Prometheus in this lab, so skip the per-node exporter pods too.
+    metricsDisabled: true
+  healthCheck:
+    muteHealthWarning:
+      # The CSI users must use aes keys on the OL10 kernel (see security.cephx
+      # above); Ceph rightly warns about that, and these mutes keep the lab
+      # health view on the warnings that matter here.
+      AUTH_INSECURE_ROTATING_SERVICE_KEY_TYPE:
+        policy: mute
+      AUTH_INSECURE_CLIENT_KEY_TYPE:
+        policy: mute
+      AUTH_INSECURE_KEYS_ALLOWED:
+        policy: mute
+      AUTH_INSECURE_KEYS_CREATABLE:
+        policy: mute
+  network:
+    connections:
+      requireMsgr2: true
+  storage:
+    useAllNodes: false
+    useAllDevices: false
+    nodes:
+      - name: k8s1
+        devices:
+          - name: vdb
+          - name: vdc
+      - name: k8s2
+        devices:
+          - name: vdb
+          - name: vdc
+      - name: k8s3
+        devices:
+          - name: vdb
+          - name: vdc
+  resources:
+    mon:
+      requests:
+        cpu: 100m
+        memory: 512Mi
+      limits:
+        memory: 1Gi
+    mgr:
+      requests:
+        cpu: 100m
+        memory: 512Mi
+      limits:
+        memory: 1Gi
+    osd:
+      requests:
+        cpu: 250m
+        memory: 1Gi
+      limits:
+        memory: 2Gi
+    prepareosd:
+      requests:
+        cpu: 50m
+        memory: 128Mi
+      limits:
+        memory: 512Mi
+    crashcollector:
+      requests:
+        cpu: 10m
+        memory: 64Mi
+      limits:
+        memory: 128Mi
+  priorityClassNames:
+    mon: system-node-critical
+    osd: system-node-critical
+    mgr: system-cluster-critical
+  cephConfig:
+    global:
+      osd_pool_default_size: "3"
+      mon_warn_on_pool_no_redundancy: "false"
+      bdev_flock_retry: "20"
+      bluefs_buffered_io: "false"
+      mon_data_avail_warn: "10"
+      # Keep each OSD inside the 2 GiB container limit set above.
+      osd_memory_target: "1073741824"
