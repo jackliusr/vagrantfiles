@@ -7,6 +7,7 @@ cd "$(dirname "$(readlink -f "$0")")"
 
 SCRIPTS=/home/vagrant/k8s-rook-lab/scripts
 SERVERS="k8s1 k8s2 k8s3"
+LAB_DOMAIN_PREFIX="${PWD##*/}"
 NS=${ROOK_LAB_NAMESPACE:-rook-demo}
 RBD_DEPLOY=rbd-web
 RBD_PVC=rbd-data
@@ -61,6 +62,42 @@ toolbox_cmd() {
 
 # Run a snippet as root on a node with the snippet on stdin.
 on() { vagrant ssh "$1" -c "sudo bash -s" 2>/dev/null; }
+
+# A vagrant-libvirt failure during "vagrant up" can leave a libvirt domain and
+# its disk volumes behind without a usable .vagrant/machines/<node>/libvirt
+# entry. The next "vagrant up" then collides with the domain, and
+# vagrant-libvirt's own cleanup crashes with "No such file or directory @
+# dir_initialize - .vagrant/machines/<node>/libvirt". Remove only nodes that
+# have no valid Vagrant state, leaving a healthy lab alone.
+cleanup_stale_libvirt() {
+  command -v virsh >/dev/null 2>&1 || return 0
+  local node domain state_dir id vol
+  for node in $SERVERS; do
+    state_dir=".vagrant/machines/$node/libvirt"
+    if [ -s "$state_dir/id" ]; then
+      id=$(tr -d '\r\n' < "$state_dir/id")
+      virsh dominfo "$id" >/dev/null 2>&1 && continue
+      echo "Removing stale Vagrant state for $node (libvirt domain $id is gone)"
+      rm -rf ".vagrant/machines/$node"
+    else
+      rm -rf ".vagrant/machines/$node"
+    fi
+    domain="${LAB_DOMAIN_PREFIX}_${node}"
+    if virsh dominfo "$domain" >/dev/null 2>&1; then
+      echo "Removing stale libvirt domain $domain (no Vagrant state for $node)"
+      virsh destroy "$domain" >/dev/null 2>&1 || true
+      virsh undefine "$domain" --remove-all-storage >/dev/null 2>&1 ||
+        virsh undefine "$domain" >/dev/null 2>&1 || true
+    fi
+    while IFS= read -r vol; do
+      [ -n "$vol" ] || continue
+      echo "Removing stale libvirt volume $vol"
+      virsh vol-delete --pool default "$vol" >/dev/null 2>&1 || true
+    done < <(virsh vol-list --pool default 2>/dev/null |
+      awk -v p="$domain" '$1 ~ ("^" p "\\.img$") || $1 ~ ("^" p "-vd[a-z]+\\.qcow2$") { print $1 }')
+  done
+  return 0
+}
 
 dashboard() {
   local pass
@@ -174,6 +211,11 @@ demo() {
 
 case "${1:-help}" in
   up)
+    cleanup_stale_libvirt
+    # Bring k8s1 up first (without provisioning) so the shared rook-pub libvirt
+    # network exists before the three parallel creates run; otherwise
+    # vagrant-libvirt can race while defining the same network.
+    vagrant up k8s1 --no-provision
     vagrant up --parallel
     echo
     if vagrant ssh k8s1 -c "sudo test -f /etc/kubernetes/admin.conf" >/dev/null 2>&1; then
@@ -245,11 +287,15 @@ case "${1:-help}" in
     vagrant halt
     ;;
   destroy)
-    vagrant destroy -f
+    cleanup_stale_libvirt
+    vagrant destroy -f || true
+    cleanup_stale_libvirt
     ;;
   clean)
-    vagrant destroy -f
-    rm -rf .runtime
+    cleanup_stale_libvirt
+    vagrant destroy -f || true
+    cleanup_stale_libvirt
+    rm -rf .runtime .vagrant
     echo "cluster and lab key removed"
     ;;
   help | -h | --help)
