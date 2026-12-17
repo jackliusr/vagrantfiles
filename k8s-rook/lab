@@ -45,23 +45,31 @@ Usage: ./lab <command> [args]
 EOF
 }
 
-guest_sh() { vagrant ssh "$1" -c "sudo bash $SCRIPTS/$2" 2> >(grep -v libvirt_ip_command >&2); }
+# vagrant ssh allocates a remote TTY for -c by default, which turns newlines
+# into CRLF, makes ceph emit ANSI colours and lets the terminal wrap tables.
+# These helpers run without a TTY and strip CR/ANSI so piping and redirecting
+# leave the tables aligned.
+clean_output() {
+  tr -d '\r' | sed -E $'s/\x1b\\[[0-9;]*[A-Za-z]//g'
+}
 
-k() { vagrant ssh k8s1 -c "sudo kubectl $(printf '%q ' "$@")" 2> >(grep -v libvirt_ip_command >&2) | tr -d '\r'; }
+guest_sh() { vagrant ssh "$1" -c "sudo bash $SCRIPTS/$2" -- -T 2> >(grep -v libvirt_ip_command >&2); }
+
+k() { vagrant ssh k8s1 -c "sudo kubectl $(printf '%q ' "$@")" -- -T 2> >(grep -v libvirt_ip_command >&2) | clean_output; }
 
 ceph_cli() {
-  vagrant ssh k8s1 -c "sudo kubectl -n $ROOK_NS exec deployment/rook-ceph-tools -- ceph $(printf '%q ' "$@")" \
-    2> >(grep -v libvirt_ip_command >&2) | tr -d '\r'
+  vagrant ssh k8s1 -c "sudo kubectl -n $ROOK_NS exec deployment/rook-ceph-tools -- ceph $(printf '%q ' "$@")" -- -T \
+    2> >(grep -v libvirt_ip_command >&2) | clean_output
 }
 
 # rbd is a separate binary in the toolbox image, not a ceph subcommand.
 toolbox_cmd() {
-  vagrant ssh k8s1 -c "sudo kubectl -n $ROOK_NS exec deployment/rook-ceph-tools -- $(printf '%q ' "$@")" \
-    2> >(grep -v libvirt_ip_command >&2) | tr -d '\r'
+  vagrant ssh k8s1 -c "sudo kubectl -n $ROOK_NS exec deployment/rook-ceph-tools -- $(printf '%q ' "$@")" -- -T \
+    2> >(grep -v libvirt_ip_command >&2) | clean_output
 }
 
 # Run a snippet as root on a node with the snippet on stdin.
-on() { vagrant ssh "$1" -c "sudo bash -s" 2>/dev/null; }
+on() { vagrant ssh "$1" -c "sudo bash -s" -- -T 2>/dev/null; }
 
 # A vagrant-libvirt failure during "vagrant up" can leave a libvirt domain and
 # its disk volumes behind without a usable .vagrant/machines/<node>/libvirt
@@ -138,7 +146,8 @@ demo() {
   fi
   k -n "$NS" get pods -l "app=$RBD_DEPLOY" -o wide | sed 's/^/    /'
   echo "    filesystem seen by the pod:"
-  k -n "$NS" exec "$rbd_pod" -c nginx -- df -Th /usr/share/nginx/html 2>/dev/null | sed 's/^/      /'
+  k -n "$NS" exec "$rbd_pod" -c nginx -- df -hPT /usr/share/nginx/html 2>/dev/null |
+    awk 'NR > 1 { printf "      filesystem %s, type %s, size %s, used %s, available %s\n", $1, $2, $3, $4, $5 }'
   file="rbd-$(date +%s).txt"
   k -n "$NS" exec "$rbd_pod" -c nginx -- sh -c "date -u +%FT%TZ > /usr/share/nginx/html/$file"
   echo "    $rbd_pod wrote and reads $file: $(k -n "$NS" exec "$rbd_pod" -c nginx -- cat "/usr/share/nginx/html/$file" 2>/dev/null)"
@@ -146,7 +155,9 @@ demo() {
   toolbox_cmd rbd ls replicapool 2>/dev/null | sed 's/^/      /' || true
   for img in $(toolbox_cmd rbd ls replicapool 2>/dev/null); do
     toolbox_cmd rbd info "replicapool/$img" 2>/dev/null |
-      grep -E "^rbd image|^[[:space:]]+(size|features|block_name_prefix)" | sed 's/^/      /' || true
+      grep -E "^rbd image|^[[:space:]]+(size|features|block_name_prefix)" |
+      awk '/^rbd image/ { print "      " $0; next }
+           { sub(/^[[:space:]]+/, ""); print "        " $0 }' || true
   done
   k -n "$NS" exec "$rbd_pod" -c nginx -- rm -f "/usr/share/nginx/html/$file" >/dev/null 2>&1 || true
   echo "    ($file removed again)"
@@ -174,7 +185,8 @@ demo() {
     k -n "$NS" exec "$pod" -c nginx -- ls -1 /usr/share/nginx/html 2>/dev/null | sed 's/^/        /'
   done
   echo "    filesystem seen by the pod:"
-  k -n "$NS" exec "${pods[0]}" -c nginx -- df -Th /usr/share/nginx/html 2>/dev/null | sed 's/^/      /'
+  k -n "$NS" exec "${pods[0]}" -c nginx -- df -hPT /usr/share/nginx/html 2>/dev/null |
+    awk 'NR > 1 { printf "      filesystem %s, type %s, size %s, used %s, available %s\n", $1, $2, $3, $4, $5 }'
   first=${pods[0]}
   last=${pods[${#pods[@]}-1]}
   file="shared-$(date +%s).txt"
@@ -194,13 +206,23 @@ demo() {
   echo "== CephFS side: filesystem, MDS pair and the CSI subvolume"
   ceph_cli fs status "$FS" 2>/dev/null | sed 's/^/    /'
   echo "    subvolumes in group $SUBVOL:"
-  ceph_cli fs subvolume ls "$FS" --group_name "$SUBVOL" 2>/dev/null | sed 's/^/      /'
+  ceph_cli fs subvolume ls "$FS" --group_name "$SUBVOL" --format json 2>/dev/null |
+    python3 -c '
+import json, sys
+try:
+    raw = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+subs = raw if isinstance(raw, list) else raw.get("subvolumes", [])
+for s in subs:
+    print(s["name"] if isinstance(s, dict) else s)
+' | sed 's/^/      /'
 
   echo
   echo "== kernel mounts on the Kubernetes nodes"
   for node in $SERVERS; do
-    mounts=$(vagrant ssh "$node" -c "mount 2>/dev/null | grep -c ' type ceph ' || true" 2>/dev/null | tr -d '\r')
-    rbd=$(vagrant ssh "$node" -c "lsblk -o NAME 2>/dev/null | grep -c '^rbd' || true" 2>/dev/null | tr -d '\r')
+    mounts=$(vagrant ssh "$node" -c "mount 2>/dev/null | grep -c ' type ceph ' || true" -- -T 2>/dev/null | tr -d '\r')
+    rbd=$(vagrant ssh "$node" -c "lsblk -o NAME 2>/dev/null | grep -c '^rbd' || true" -- -T 2>/dev/null | tr -d '\r')
     echo "    $node: ${mounts:-0} kernel CephFS mount(s), ${rbd:-0} mapped RBD device(s)"
   done
 
@@ -270,8 +292,8 @@ case "${1:-help}" in
   toolbox)
     shift
     if [ $# -gt 0 ]; then
-      vagrant ssh k8s1 -c "sudo kubectl -n $ROOK_NS exec deployment/rook-ceph-tools -- $(printf '%q ' "$@")" \
-        2> >(grep -v libvirt_ip_command >&2)
+      vagrant ssh k8s1 -c "sudo kubectl -n $ROOK_NS exec deployment/rook-ceph-tools -- $(printf '%q ' "$@")" -- -T \
+        2> >(grep -v libvirt_ip_command >&2) | clean_output
     else
       vagrant ssh k8s1 -c "sudo kubectl -n $ROOK_NS exec -it deployment/rook-ceph-tools -- bash"
     fi
