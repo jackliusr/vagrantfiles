@@ -146,7 +146,8 @@ self-signed certificate; user `admin`, password from `./lab dashboard`).
 `./lab ceph-cli` runs `ceph` in the toolbox pod (`./lab ceph-cli -s` shows the
 cluster status, `./lab ceph-cli osd df` shows per-OSD usage). `./lab toolbox`
 opens a shell in that pod, and `./lab ssh [node]` opens a shell on a node.
-`./lab kubectl` runs kubectl on `k8s1`.
+`./lab kubectl` runs kubectl on `k8s1`; interactive commands such as
+`./lab kubectl -n rook-demo exec -it <pod> -- sh` keep a real TTY.
 
 ## What each provisioning step does
 

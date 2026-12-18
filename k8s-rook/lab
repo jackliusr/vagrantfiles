@@ -55,7 +55,29 @@ clean_output() {
 
 guest_sh() { vagrant ssh "$1" -c "sudo bash $SCRIPTS/$2" -- -T 2> >(grep -v libvirt_ip_command >&2); }
 
-k() { vagrant ssh k8s1 -c "sudo kubectl $(printf '%q ' "$@")" -- -T 2> >(grep -v libvirt_ip_command >&2) | clean_output; }
+# Interactive kubectl commands (exec -it, attach, edit) need a real TTY;
+# running them through "-- -T" or the clean_output pipe fails with
+# "Unable to use a TTY - input is not a terminal or the right kind of file".
+kubectl_wants_tty() {
+  local arg
+  for arg in "$@"; do
+    case "$arg" in
+      --) break ;;
+      -t | --tty | --tty=true | --tty=1 | --tty=t | --tty=T | --tty=TRUE | --tty=True) return 0 ;;
+      edit | attach) return 0 ;;
+      -[it]*) [[ "$arg" =~ ^-[it]*t[it]*$ ]] && return 0 ;;
+    esac
+  done
+  return 1
+}
+
+k() {
+  if kubectl_wants_tty "$@"; then
+    vagrant ssh k8s1 -c "sudo kubectl $(printf '%q ' "$@")" 2> >(grep -v libvirt_ip_command >&2)
+  else
+    vagrant ssh k8s1 -c "sudo kubectl $(printf '%q ' "$@")" -- -T 2> >(grep -v libvirt_ip_command >&2) | clean_output
+  fi
+}
 
 ceph_cli() {
   vagrant ssh k8s1 -c "sudo kubectl -n $ROOK_NS exec deployment/rook-ceph-tools -- ceph $(printf '%q ' "$@")" -- -T \
