@@ -1,0 +1,70 @@
+# Three replicas, one per node, all serving the same NFS directory. The
+# anti-affinity rule is required rather than preferred because the point of the
+# lab is to see the volume shared between nodes, not between pods on one node.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nginx
+  namespace: nfs-demo
+  labels:
+    app: nginx
+    app.kubernetes.io/part-of: nfs-demo
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: nginx
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      # A replacement pod may only start once the old one is gone, so the
+      # anti-affinity rule is never asked to fit four replicas on three nodes.
+      maxSurge: 0
+      maxUnavailable: 1
+  template:
+    metadata:
+      labels:
+        app: nginx
+    spec:
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app: nginx
+              topologyKey: kubernetes.io/hostname
+      securityContext:
+        runAsUser: 10000
+        runAsGroup: 10000
+        fsGroup: 10000
+        fsGroupChangePolicy: "OnRootMismatch"
+      containers:
+        - name: nginx
+          image: nginx:alpine
+          securityContext:
+            capabilities:
+              add: ["NET_BIND_SERVICE"]
+          ports:
+            - name: http
+              containerPort: 80
+          readinessProbe:
+            httpGet:
+              path: /
+              port: http
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          volumeMounts:
+            - name: data
+              mountPath: /usr/share/nginx/html
+            - name: cache
+              mountPath: /var/cache/nginx
+            - name: run
+              mountPath: /var/run
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: nfs-k8s-data
+        - name: cache
+          emptyDir: {}
+        - name: run
+          emptyDir: {}
